@@ -1,5 +1,6 @@
 mod db;
 mod expr;
+mod runner;
 mod spec;
 
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use anyhow::bail;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-use crate::db::{Db, RunRecord, StepRun};
+use crate::db::{Db, NewRun, RunRecord, StepRun};
 use crate::spec::{WorkflowSpec, topo_order};
 
 /// A serverless, CLI-only local workflow runner
@@ -25,8 +26,6 @@ struct Cli {
     command: Command,
 }
 
-// Some arguments are not read until the runner is implemented.
-#[expect(dead_code)]
 #[derive(Subcommand)]
 enum Command {
     /// Check a workflow file
@@ -73,7 +72,13 @@ enum Command {
     },
     /// Execute a recorded run (used by --detach)
     #[command(name = "__exec", hide = true)]
-    Exec { run_id: String },
+    Exec {
+        run_id: String,
+        #[arg(long)]
+        retry: bool,
+        #[arg(long, value_name = "ID", requires = "retry")]
+        from_step: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -100,16 +105,129 @@ fn main() {
 fn run(cli: Cli) -> anyhow::Result<()> {
     let json = cli.json;
     let open = || Db::open(&db::db_path(cli.db.as_deref())?);
+    let db_file =
+        || -> anyhow::Result<PathBuf> { Ok(std::path::absolute(db::db_path(cli.db.as_deref())?)?) };
     match cli.command {
         Command::Validate { workflow } => validate(&workflow, json),
         Command::Status { run_id } => status(&open()?, &run_id, json),
         Command::List { status } => list(&open()?, status, json),
         Command::Logs { run_id, step } => logs(&open()?, &run_id, step.as_deref(), json),
-        Command::Start { .. }
-        | Command::Stop { .. }
-        | Command::Retry { .. }
-        | Command::Exec { .. } => bail!("not implemented"),
+        Command::Start {
+            workflow,
+            run_id,
+            detach,
+            params,
+            trailing_params,
+        } => {
+            let params: Vec<String> = params.into_iter().chain(trailing_params).collect();
+            start(&db_file()?, &workflow, run_id, &params, detach, json)
+        }
+        Command::Stop { run_id } => {
+            let status = runner::stop(&open()?, &run_id)?;
+            if json {
+                println!("{}", json!({ "run_id": run_id, "status": status }));
+            } else {
+                println!("run {run_id} {status}");
+            }
+            Ok(())
+        }
+        Command::Retry {
+            run_id,
+            step,
+            detach,
+        } => retry(&db_file()?, &run_id, step.as_deref(), detach, json),
+        Command::Exec {
+            run_id,
+            retry,
+            from_step,
+        } => runner::execute(&open()?, &run_id, retry, from_step.as_deref()),
     }
+}
+
+fn start(
+    db_file: &Path,
+    workflow: &Path,
+    run_id: Option<String>,
+    params: &[String],
+    detach: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let params = params
+        .iter()
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) => Ok((k.to_string(), v.to_string())),
+            None => bail!("invalid parameter `{p}`: expected K=V"),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let (spec, yaml) = WorkflowSpec::load(workflow)?;
+    let params = spec.resolve_params(&params)?;
+    let run_id = run_id.unwrap_or_else(|| ulid::Ulid::generate().to_string());
+    let workflow_path = std::path::absolute(workflow)?;
+    let db = Db::open(db_file)?;
+    if !detach {
+        runner::install_signal_handlers()?;
+    }
+    db.create_run(&NewRun {
+        run_id: &run_id,
+        workflow_name: spec.name.as_deref(),
+        workflow_path: &workflow_path.to_string_lossy(),
+        workflow_yaml: &yaml,
+        params: &params,
+        pid: (!detach).then(std::process::id),
+    })?;
+    if detach {
+        let pid = runner::detach(&db, db_file, &run_id, false, None)?;
+        print_detached(&run_id, pid, json);
+        return Ok(());
+    }
+    runner::execute(&db, &run_id, false, None)?;
+    finish_foreground(&db, &run_id, json)
+}
+
+fn retry(
+    db_file: &Path,
+    run_id: &str,
+    step: Option<&str>,
+    detach: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let db = Db::open(db_file)?;
+    if !detach {
+        runner::install_signal_handlers()?;
+    }
+    runner::prepare_retry(&db, run_id, step)?;
+    if detach {
+        let pid = runner::detach(&db, db_file, run_id, true, step)?;
+        print_detached(run_id, pid, json);
+        return Ok(());
+    }
+    runner::execute(&db, run_id, true, step)?;
+    finish_foreground(&db, run_id, json)
+}
+
+fn print_detached(run_id: &str, pid: u32, json: bool) {
+    if json {
+        println!(
+            "{}",
+            json!({ "run_id": run_id, "pid": pid, "status": db::RUNNING })
+        );
+    } else {
+        println!("run {run_id} started (pid {pid})");
+    }
+}
+
+/// Prints the summary of a run and exits non-zero unless it succeeded.
+fn finish_foreground(db: &Db, run_id: &str, json: bool) -> anyhow::Result<()> {
+    let run = db.get_run(run_id)?;
+    if json {
+        println!("{}", serde_json::to_string(&run)?);
+    } else {
+        print_run(&run);
+    }
+    if run.status != db::SUCCEEDED {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn validate(path: &Path, json: bool) -> anyhow::Result<()> {
@@ -121,7 +239,12 @@ fn validate(path: &Path, json: bool) -> anyhow::Result<()> {
     if json {
         println!(
             "{}",
-            json!({ "valid": true, "name": spec.name, "steps": order })
+            json!({
+                "valid": true,
+                "name": spec.name,
+                "description": spec.description,
+                "steps": order,
+            })
         );
     } else {
         println!("{} is valid", path.display());

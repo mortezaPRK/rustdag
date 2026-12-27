@@ -1,8 +1,5 @@
 //! `${...}` interpolation and the `when` / `until` expression language.
 
-// Parts of this module are only used by the runner, which is not written yet.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
