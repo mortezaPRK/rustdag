@@ -1,8 +1,5 @@
 //! The SQLite store shared by every `rd` process.
 
-// Parts of this module are only used by the runner, which is not written yet.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -95,12 +92,15 @@ pub struct Output {
 
 /// The database path: `--db` / `RUSTDAG_DB` if set, else the default.
 pub fn db_path(explicit: Option<&Path>) -> Result<PathBuf> {
-    let path = explicit.unwrap_or(Path::new("~/.local/share/rustdag/rustdag.db"));
+    expand_tilde(explicit.unwrap_or(Path::new("~/.local/share/rustdag/rustdag.db")))
+}
+
+pub fn expand_tilde(path: &Path) -> Result<PathBuf> {
     match path.strip_prefix("~") {
         Ok(rest) => {
             let home = std::env::var_os("HOME")
                 .filter(|h| !h.is_empty())
-                .context("HOME is not set; pass --db <path>")?;
+                .context("HOME is not set, so `~` cannot be expanded")?;
             Ok(PathBuf::from(home).join(rest))
         }
         Err(_) => Ok(path.to_path_buf()),
@@ -369,9 +369,32 @@ impl Db {
         })
     }
 
-    /// `step_id -> key -> value` from each step's latest iteration. A step that
-    /// succeeded or was skipped in a later iteration without writing a key no
-    /// longer has a value for it.
+    /// Forgets a step's outputs before it runs again.
+    pub fn clear_outputs(&self, run_id: &str, step_id: &str) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "DELETE FROM outputs WHERE run_id = ?1 AND step_id = ?2",
+                (run_id, step_id),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Marks steps left `running` by a runner that no longer exists.
+    pub fn abort_running_steps(&self, run_id: &str) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE step_runs SET status = ?2, finished_at = ?3
+                 WHERE run_id = ?1 AND status = ?4",
+                (run_id, ABORTED, now(), RUNNING),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// `step_id -> key -> value` from the iteration in which each step last
+    /// succeeded or was skipped, else its highest iteration with outputs. A retried
+    /// loop restarts at iteration 1, so the highest number need not be the latest.
     pub fn get_latest_outputs(
         &self,
         run_id: &str,
@@ -379,13 +402,13 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT step_id, key, value FROM outputs o
              WHERE run_id = ?1
-               AND iteration = (SELECT MAX(iteration) FROM (
-                     SELECT iteration FROM outputs
-                     WHERE run_id = o.run_id AND step_id = o.step_id
-                     UNION ALL
-                     SELECT iteration FROM step_runs
-                     WHERE run_id = o.run_id AND step_id = o.step_id
-                       AND status IN (?2, ?3)))",
+               AND iteration = COALESCE(
+                     (SELECT iteration FROM step_runs
+                      WHERE run_id = o.run_id AND step_id = o.step_id
+                        AND status IN (?2, ?3)
+                      ORDER BY id DESC LIMIT 1),
+                     (SELECT MAX(iteration) FROM outputs
+                      WHERE run_id = o.run_id AND step_id = o.step_id))",
         )?;
         let mut rows = stmt.query((run_id, SUCCEEDED, SKIPPED))?;
         let mut outputs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -572,6 +595,7 @@ mod tests {
         step(&db, "a", 2, RUNNING);
         assert_eq!(latest("a").unwrap()["k"], "one");
 
+        step(&db, "a", 2, SUCCEEDED);
         db.upsert_output("r", "a", 2, "k", "draft").unwrap();
         db.upsert_output("r", "a", 2, "k", "two").unwrap();
         let outputs = latest("a").unwrap();
@@ -584,9 +608,13 @@ mod tests {
         assert_eq!(latest("a"), None);
 
         let runs = db.list_step_runs("r").unwrap();
-        assert_eq!(runs.len(), 3);
+        assert_eq!(runs.len(), 4);
         assert_eq!(runs[0].stdout_path.as_deref(), Some("/out"));
-        assert_eq!(db.next_attempt("r", "a", 2).unwrap(), 2);
+        assert_eq!(db.next_attempt("r", "a", 2).unwrap(), 3);
+
+        // A retry that restarts at iteration 1 supersedes later iterations.
+        step(&db, "a", 1, SUCCEEDED);
+        assert_eq!(latest("a").unwrap()["k"], "one");
     }
 
     #[test]

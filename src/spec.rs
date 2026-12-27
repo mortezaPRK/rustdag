@@ -1,8 +1,5 @@
 //! Workflow definitions: YAML parsing, validation and parameters.
 
-// Parts of this module are only used by the runner, which is not written yet.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;

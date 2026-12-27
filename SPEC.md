@@ -118,6 +118,7 @@ A list of cleanup steps, guaranteed to run on success, failure or `rd stop`.
 - `rd stop <run-id>` - terminates the active process group cleanly and runs `on_exit`.
 - `rd retry <run-id> [--step <id>] [--detach]` - skips steps that already succeeded, keeps their outputs
   and re-runs from the failed or interrupted step. Refuses `running` and `succeeded` runs.
+- Foreground `rd start` and `rd retry` exit 0 if the run `succeeded`, non-zero if it `failed` or was `aborted`.
 
 ## Engineering
 Rust stable, edition 2024. `rusqlite` (bundled), `clap` derive, `serde`. Errors are clear and actionable.
