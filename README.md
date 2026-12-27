@@ -12,6 +12,26 @@ No server, UI or scheduler.
 
 ## Install
 
+Download the latest [release](https://github.com/mortezaPRK/rustdag/releases) for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) or macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`):
+
+```sh
+(
+  set -eu # stop before installing if anything fails
+  target=aarch64-apple-darwin
+  url=https://github.com/mortezaPRK/rustdag/releases/latest/download
+  dir=$(mktemp -d) # so that no file of yours is overwritten
+  trap 'rm -rf "$dir"' EXIT
+  cd "$dir"
+  curl --fail-early -fsSLO "$url/rd-$target.tar.gz" -O "$url/SHA256SUMS"
+  sum=$(grep "  rd-$target.tar.gz\$" SHA256SUMS)
+  echo "$sum" | shasum -a 256 -c -
+  tar -xzf "rd-$target.tar.gz" rd
+  mkdir -p ~/.local/bin && mv rd ~/.local/bin/
+)
+```
+
+Or, with stable Rust, run this from the repository:
+
 ```sh
 cargo install --path .
 ```
