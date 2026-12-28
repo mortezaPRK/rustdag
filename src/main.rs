@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use crate::db::{Db, NewRun, RunRecord, StepRun};
+use crate::runner::ExecMode;
 use crate::spec::{WorkflowSpec, topo_order};
 
 /// A serverless, CLI-only local workflow runner
@@ -59,13 +60,29 @@ enum Command {
         #[arg(long, value_name = "ID")]
         step: Option<String>,
     },
-    /// Stop a running run
+    /// Stop a running or waiting run
     Stop { run_id: String },
     /// Re-run a failed or aborted run
     Retry {
         run_id: String,
         #[arg(long, value_name = "ID")]
         step: Option<String>,
+        /// Run in the background and return immediately
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Supply outputs to a waiting step and resume the run
+    Respond {
+        run_id: String,
+        /// Waiting step ID [default: the single waiting step]
+        #[arg(long, value_name = "ID")]
+        step: Option<String>,
+        /// Specific waiting step run ID (from `rd status --json`)
+        #[arg(long, value_name = "ID")]
+        wait_id: Option<i64>,
+        /// Set a step output
+        #[arg(long = "output", value_name = "K=V")]
+        outputs: Vec<String>,
         /// Run in the background and return immediately
         #[arg(long)]
         detach: bool,
@@ -78,12 +95,19 @@ enum Command {
         retry: bool,
         #[arg(long, value_name = "ID", requires = "retry")]
         from_step: Option<String>,
+        #[arg(long, conflicts_with = "retry")]
+        resume: bool,
+        #[arg(long, value_name = "PID")]
+        owner_pid: Option<u32>,
+        #[arg(long, value_name = "GEN")]
+        generation: Option<i64>,
     },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Status {
     Running,
+    Waiting,
     Succeeded,
     Failed,
     Aborted,
@@ -136,11 +160,46 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             step,
             detach,
         } => retry(&db_file()?, &run_id, step.as_deref(), detach, json),
+        Command::Respond {
+            run_id,
+            step,
+            wait_id,
+            outputs,
+            detach,
+        } => respond(
+            &db_file()?,
+            &run_id,
+            step.as_deref(),
+            wait_id,
+            &outputs,
+            detach,
+            json,
+        ),
         Command::Exec {
             run_id,
             retry,
             from_step,
-        } => runner::execute(&open()?, &run_id, retry, from_step.as_deref()),
+            resume,
+            owner_pid,
+            generation,
+        } => {
+            let mode = if resume {
+                ExecMode::Resume
+            } else if retry {
+                ExecMode::Retry {
+                    from_step: from_step.as_deref(),
+                }
+            } else {
+                ExecMode::Start
+            };
+            let db = open()?;
+            let generation = match generation {
+                Some(g) => g,
+                None => db.get_run(&run_id)?.generation,
+            };
+            runner::execute(&db, &run_id, mode, owner_pid, generation)?;
+            Ok(())
+        }
     }
 }
 
@@ -173,15 +232,16 @@ fn start(
         workflow_path: &workflow_path.to_string_lossy(),
         workflow_yaml: &yaml,
         params: &params,
-        pid: (!detach).then(std::process::id),
+        pid: Some(std::process::id()),
     })?;
+    let generation = 1;
     if detach {
-        let pid = runner::detach(&db, db_file, &run_id, false, None)?;
+        let pid = runner::detach(&db, db_file, &run_id, ExecMode::Start, generation)?;
         print_detached(&run_id, pid, json);
         return Ok(());
     }
-    runner::execute(&db, &run_id, false, None)?;
-    finish_foreground(&db, &run_id, json)
+    let run = runner::execute(&db, &run_id, ExecMode::Start, None, generation)?;
+    finish_foreground(&run, json)
 }
 
 fn retry(
@@ -195,14 +255,45 @@ fn retry(
     if !detach {
         runner::install_signal_handlers()?;
     }
-    runner::prepare_retry(&db, run_id, step)?;
+    let prepared = runner::prepare_retry(&db, run_id, step, std::process::id())?;
+    let mode = ExecMode::Retry { from_step: step };
     if detach {
-        let pid = runner::detach(&db, db_file, run_id, true, step)?;
+        let pid = runner::detach(&db, db_file, run_id, mode, prepared.generation)?;
         print_detached(run_id, pid, json);
         return Ok(());
     }
-    runner::execute(&db, run_id, true, step)?;
-    finish_foreground(&db, run_id, json)
+    let run = runner::execute(&db, run_id, mode, None, prepared.generation)?;
+    finish_foreground(&run, json)
+}
+
+fn respond(
+    db_file: &Path,
+    run_id: &str,
+    step: Option<&str>,
+    wait_id: Option<i64>,
+    outputs: &[String],
+    detach: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let outputs = outputs
+        .iter()
+        .map(|o| match o.split_once('=') {
+            Some((k, v)) => Ok((k.to_string(), v.to_string())),
+            None => bail!("invalid output `{o}`: expected K=V"),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let db = Db::open(db_file)?;
+    if !detach {
+        runner::install_signal_handlers()?;
+    }
+    let prepared = db.prepare_respond(run_id, step, wait_id, &outputs, std::process::id())?;
+    if detach {
+        let pid = runner::detach(&db, db_file, run_id, ExecMode::Resume, prepared.generation)?;
+        print_detached(run_id, pid, json);
+        return Ok(());
+    }
+    let run = runner::execute(&db, run_id, ExecMode::Resume, None, prepared.generation)?;
+    finish_foreground(&run, json)
 }
 
 fn print_detached(run_id: &str, pid: u32, json: bool) {
@@ -216,15 +307,14 @@ fn print_detached(run_id: &str, pid: u32, json: bool) {
     }
 }
 
-/// Prints the summary of a run and exits non-zero unless it succeeded.
-fn finish_foreground(db: &Db, run_id: &str, json: bool) -> anyhow::Result<()> {
-    let run = db.get_run(run_id)?;
+/// Prints the summary of a run and exits non-zero unless it succeeded or is waiting.
+fn finish_foreground(run: &RunRecord, json: bool) -> anyhow::Result<()> {
     if json {
-        println!("{}", serde_json::to_string(&run)?);
+        println!("{}", serde_json::to_string(run)?);
     } else {
-        print_run(&run);
+        print_run(run);
     }
-    if run.status != db::SUCCEEDED {
+    if run.status != db::SUCCEEDED && run.status != db::WAITING {
         std::process::exit(1);
     }
     Ok(())
@@ -279,6 +369,9 @@ fn status(db: &Db, run_id: &str, json: bool) -> anyhow::Result<()> {
             .map(|code| format!(" exit {code}"))
             .unwrap_or_default();
         println!("  {}  {}{exit}", step_label(step), step.status);
+        if let Some(prompt) = &step.prompt {
+            println!("    prompt: {prompt}");
+        }
         for path in [&step.stdout_path, &step.stderr_path].into_iter().flatten() {
             println!("    {path}");
         }

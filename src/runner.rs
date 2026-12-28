@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::db::{self, ABORTED, Db, FAILED, NewStepRun, RUNNING, RunRecord, SKIPPED, SUCCEEDED};
+use crate::db::{
+    self, ABORTED, Db, FAILED, NewStepRun, RUNNING, RunRecord, SKIPPED, SUCCEEDED, WAITING,
+};
 use crate::expr::{EvalContext, extract_json_path, interpolate, parse_expr};
 use crate::spec::{
-    LoopSpec, OnExhaust, OnExitStepSpec, OutputExtract, StepSpec, WorkflowSpec, topo_order,
+    LoopSpec, OnExhaust, OnExitStepSpec, OutputExtract, StepSpec, WaitSpec, WorkflowSpec,
+    topo_order,
 };
 
 const POLL: Duration = Duration::from_millis(25);
@@ -74,24 +77,42 @@ pub fn install_signal_handlers() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub enum ExecMode<'a> {
+    Start,
+    Retry { from_step: Option<&'a str> },
+    Resume,
+}
+
 /// Runs `__exec` for a recorded run in a new session and stores its PID.
 pub fn detach(
     db: &Db,
     db_file: &Path,
     run_id: &str,
-    retry: bool,
-    from_step: Option<&str>,
+    mode: ExecMode<'_>,
+    generation: i64,
 ) -> Result<u32> {
     let spawn = || -> Result<Child> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg("--db").arg(db_file).arg("__exec");
-        if retry {
-            cmd.arg("--retry");
+        match mode {
+            ExecMode::Start => {}
+            ExecMode::Retry { from_step } => {
+                cmd.arg("--retry");
+                if let Some(step) = from_step {
+                    cmd.arg(format!("--from-step={step}"));
+                }
+            }
+            ExecMode::Resume => {
+                cmd.arg("--resume");
+            }
         }
-        if let Some(step) = from_step {
-            cmd.arg(format!("--from-step={step}"));
-        }
-        cmd.arg("--").arg(run_id);
+        cmd.arg("--owner-pid")
+            .arg(std::process::id().to_string())
+            .arg("--generation")
+            .arg(generation.to_string())
+            .arg("--")
+            .arg(run_id);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -110,11 +131,12 @@ pub fn detach(
     };
     match spawn() {
         Ok(child) => {
-            db.update_run_pid(run_id, child.id())?;
+            db.transfer_run_pid(run_id, generation, std::process::id(), child.id())?;
             Ok(child.id())
         }
         Err(e) => {
             let error = format!("cannot start the runner: {e:#}");
+            let _ = db.abort_running_steps(run_id);
             db.finish_run(run_id, FAILED, None, Some(&error))?;
             bail!(error)
         }
@@ -122,29 +144,51 @@ pub fn detach(
 }
 
 /// Moves a run back to `running`, ready for `execute` in retry mode.
-pub fn prepare_retry(db: &Db, run_id: &str, from_step: Option<&str>) -> Result<()> {
-    db.prepare_retry(run_id, from_step)?;
-    remove_if_present(&db.log_dir_for_run(run_id).join(ON_EXIT_MARKER))
+pub fn prepare_retry(
+    db: &Db,
+    run_id: &str,
+    from_step: Option<&str>,
+    pid: u32,
+) -> Result<RunRecord> {
+    let run = db.prepare_retry(run_id, from_step, pid)?;
+    remove_if_present(&db.log_dir_for_run(run_id).join(ON_EXIT_MARKER))?;
+    Ok(run)
 }
 
-/// Executes a `running` run to completion and records its outcome.
-pub fn execute(db: &Db, run_id: &str, retry: bool, from_step: Option<&str>) -> Result<()> {
+/// Executes a `running` run to completion (or until it pauses at a `wait` step)
+/// and records its outcome, returning the resulting `RunRecord` snapshot.
+pub fn execute(
+    db: &Db,
+    run_id: &str,
+    mode: ExecMode<'_>,
+    owner_pid: Option<u32>,
+    generation: i64,
+) -> Result<RunRecord> {
     install_signal_handlers()?;
-    let run = db.get_run(run_id)?;
-    if run.status != RUNNING {
-        bail!("run `{run_id}` is {}, not running", run.status);
+    if !db.claim_exec_pid(run_id, generation, owner_pid, std::process::id())? {
+        let run = db.get_run(run_id)?;
+        bail!("run `{run_id}` is {}, not owned by this runner", run.status);
     }
-    db.update_run_pid(run_id, std::process::id())?;
+    let run = db.get_run(run_id)?;
 
     let runner = match Runner::new(db, run) {
         Ok(runner) => runner,
-        Err(e) => return db.finish_run(run_id, FAILED, None, Some(&format!("{e:#}"))),
+        Err(e) => {
+            let _ = db.abort_running_steps(run_id);
+            return db.finish_run(run_id, FAILED, None, Some(&format!("{e:#}")));
+        }
     };
     let mut outcome = runner
-        .run_dag(retry, from_step)
+        .run_dag(mode)
         .unwrap_or_else(|e| Outcome::failed(None, format!("{e:#}")));
     if stop_requested() {
         outcome = Outcome::Aborted;
+    }
+    if let Outcome::Waiting { pending } = outcome {
+        return db.pause_run(run_id, &pending);
+    }
+    if matches!(outcome, Outcome::Aborted) {
+        db.abort_running_steps(run_id)?;
     }
     let cleanup = runner.run_on_exit();
     if matches!(outcome, Outcome::Succeeded) {
@@ -159,58 +203,97 @@ pub fn execute(db: &Db, run_id: &str, retry: bool, from_step: Option<&str>) -> R
             db.finish_run(run_id, FAILED, exit_code, Some(&error))
         }
         Outcome::Aborted => db.finish_run(run_id, ABORTED, None, Some("stopped")),
+        Outcome::Waiting { .. } => unreachable!("waiting outcome handled before on_exit"),
     }
 }
 
-/// Stops a `running` run and returns its resulting status.
+/// Stops a `running` or `waiting` run and returns its resulting status.
 pub fn stop(db: &Db, run_id: &str) -> Result<String> {
-    let run = db.get_run(run_id)?;
-    if run.status != RUNNING {
-        bail!(
-            "cannot stop run `{run_id}`: it is {}, not running",
-            run.status
-        );
-    }
-    let pid = run
-        .pid
-        .and_then(|p| libc::pid_t::try_from(p).ok())
-        .filter(|&p| p > 1 && alive(p));
-    if let Some(pid) = pid {
-        kill(pid, libc::SIGTERM);
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while Instant::now() < deadline {
-            // Checked before the status, so a runner that exits in between is
-            // not mistaken for one that died while running.
-            let gone = !alive(pid);
-            let status = db.get_run(run_id)?.status;
-            if status != RUNNING {
-                return Ok(status);
-            }
-            if gone {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+    let initial = db.get_run(run_id)?;
+    let target_gen = initial.generation;
+    let mut first = true;
+    'outer: loop {
+        let run = if first {
+            initial.clone()
+        } else {
+            db.get_run(run_id)?
+        };
+        let is_first = std::mem::replace(&mut first, false);
+        if run.generation != target_gen {
+            return Ok(run.status);
         }
-        if alive(pid) {
-            // SAFETY: `getpgid` has no memory effects.
-            if unsafe { libc::getpgid(pid) } == pid {
-                kill(-pid, libc::SIGKILL);
+        if run.status == WAITING {
+            if db.claim_waiting_for_stop(run_id, target_gen, std::process::id())? {
+                return finalize_claimed_run(db, run_id);
             }
-            kill(pid, libc::SIGKILL);
+            continue;
+        }
+        if run.status != RUNNING {
+            if is_first {
+                bail!(
+                    "cannot stop run `{run_id}`: it is {}, not running or waiting",
+                    run.status
+                );
+            }
+            return Ok(run.status);
+        }
+        let pid = run
+            .pid
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+            .filter(|&p| p > 1 && alive(p));
+        if let Some(pid) = pid {
+            kill(pid, libc::SIGTERM);
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            while Instant::now() < deadline {
+                // Checked before the status, so a runner that exits in between is
+                // not mistaken for one that died while running.
+                let gone = !alive(pid);
+                let current = db.get_run(run_id)?;
+                if current.generation != target_gen {
+                    return Ok(current.status);
+                }
+                if current.status == WAITING {
+                    continue 'outer;
+                }
+                if current.status != RUNNING {
+                    return Ok(current.status);
+                }
+                if current.pid != run.pid {
+                    continue 'outer;
+                }
+                if gone {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive(pid) {
+                let current = db.get_run(run_id)?;
+                if current.generation != target_gen {
+                    return Ok(current.status);
+                }
+                if current.status != RUNNING || current.pid != run.pid {
+                    continue 'outer;
+                }
+                // SAFETY: `getpgid` has no memory effects.
+                if unsafe { libc::getpgid(pid) } == pid {
+                    kill(-pid, libc::SIGKILL);
+                }
+                kill(pid, libc::SIGKILL);
+            }
+        }
+        if db.claim_dead_run_for_stop(run_id, target_gen, run.pid, std::process::id())? {
+            return finalize_claimed_run(db, run_id);
         }
     }
-    finalize_dead_run(db, run_id)
 }
 
 /// Cleans up after a runner that can no longer do so itself.
-fn finalize_dead_run(db: &Db, run_id: &str) -> Result<String> {
+/// Caller must have already atomically set `status = RUNNING, pid = std::process::id()`.
+fn finalize_claimed_run(db: &Db, run_id: &str) -> Result<String> {
     install_signal_handlers()?;
     let run = db.get_run(run_id)?;
-    if run.status != RUNNING {
-        return Ok(run.status);
-    }
-    // Take ownership, so that another `rd stop` waits for this one.
-    db.update_run_pid(run_id, std::process::id())?;
+    // Enforce CLEANUP_BUDGET on `on_exit` steps when stopping a waiting or dead run.
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
     let log_dir = db.log_dir_for_run(run_id);
     let pgid_file = log_dir.join(PGID_FILE);
     if let Some(pgid) = std::fs::read_to_string(&pgid_file)
@@ -231,8 +314,8 @@ fn finalize_dead_run(db: &Db, run_id: &str) -> Result<String> {
             Err(e) => error = format!("stopped; cannot run on_exit: {e:#}"),
         }
     }
-    db.finish_run(run_id, ABORTED, None, Some(&error))?;
-    Ok(ABORTED.to_string())
+    let finished = db.finish_run(run_id, ABORTED, None, Some(&error))?;
+    Ok(finished.status)
 }
 
 fn kill(pid: libc::pid_t, signal: libc::c_int) -> bool {
@@ -275,6 +358,9 @@ fn remove_if_present(path: &Path) -> Result<()> {
 
 enum Outcome {
     Succeeded,
+    Waiting {
+        pending: Vec<String>,
+    },
     Failed {
         exit_code: Option<i32>,
         error: String,
@@ -337,6 +423,7 @@ struct Runner<'a> {
     run_id: String,
     spec: WorkflowSpec,
     params: BTreeMap<String, String>,
+    pending_steps: BTreeSet<String>,
     workflow_path: PathBuf,
     log_dir: PathBuf,
     cleanup_deadline: Cell<Option<Instant>>,
@@ -347,10 +434,15 @@ impl<'a> Runner<'a> {
         let log_dir = db.log_dir_for_run(&run.run_id);
         std::fs::create_dir_all(&log_dir)
             .with_context(|| format!("cannot create {}", log_dir.display()))?;
+        let pending_steps = match &run.pending_steps_json {
+            Some(json) => serde_json::from_str(json)?,
+            None => BTreeSet::new(),
+        };
         Ok(Self {
             db,
             spec: WorkflowSpec::parse(&run.workflow_yaml)?,
             params: serde_json::from_str(&run.params_json)?,
+            pending_steps,
             workflow_path: PathBuf::from(run.workflow_path),
             run_id: run.run_id,
             log_dir,
@@ -386,38 +478,87 @@ impl<'a> Runner<'a> {
         Ok(parse_expr(source)?.is_true(&self.context(loop_index)?))
     }
 
-    fn run_dag(&self, retry: bool, from_step: Option<&str>) -> Result<Outcome> {
+    fn run_dag(&self, mode: ExecMode<'_>) -> Result<Outcome> {
         remove_if_present(&self.log_dir.join(ON_EXIT_MARKER))?;
-        let skip = if retry {
-            self.skip_succeeded(from_step)?
-        } else {
-            BTreeSet::new()
+        let (skip, forced) = match mode {
+            ExecMode::Start => (BTreeSet::new(), BTreeSet::new()),
+            ExecMode::Retry { from_step } => self.skip_succeeded(from_step, false)?,
+            ExecMode::Resume => self.skip_succeeded(None, true)?,
         };
-        for i in topo_order(&self.spec.steps)? {
+        let order = topo_order(&self.spec.steps)?;
+        let mut remaining_forced: BTreeSet<String> =
+            forced.into_iter().map(str::to_string).collect();
+        if !matches!(mode, ExecMode::Start) {
+            let initial_pending: Vec<String> = order
+                .iter()
+                .map(|&i| self.spec.steps[i].id.as_str())
+                .filter(|id| remaining_forced.contains(*id))
+                .map(str::to_string)
+                .collect();
+            self.db.set_pending_steps(&self.run_id, &initial_pending)?;
+        }
+        for i in order {
             if stop_requested() {
+                let pending: Vec<String> = remaining_forced.into_iter().collect();
+                self.db.set_pending_steps(&self.run_id, &pending)?;
                 return Ok(Outcome::Aborted);
             }
             let step = &self.spec.steps[i];
             if skip.contains(step.id.as_str()) {
                 continue;
             }
-            self.db.clear_outputs(&self.run_id, &step.id)?;
-            let outcome = match &step.loop_spec {
-                Some(body) => self.run_loop(step, body)?,
-                None => self.run_task(&Task::from_step(step, None, 0))?,
+            let outcome = if let Some(body) = &step.loop_spec {
+                if matches!(mode, ExecMode::Resume)
+                    && let Some(row) = self.db.find_running_loop_step_run(&self.run_id, &step.id)?
+                {
+                    self.resume_loop(&step.id, body, row)?
+                } else {
+                    self.db.clear_outputs(&self.run_id, &step.id)?;
+                    self.run_loop(step, body)?
+                }
+            } else if let Some(wait) = &step.wait {
+                self.db.clear_outputs(&self.run_id, &step.id)?;
+                self.run_wait(step, wait, None, 0)?
+            } else {
+                self.db.clear_outputs(&self.run_id, &step.id)?;
+                self.run_task(&Task::from_step(step, None, 0))?
             };
-            if !matches!(outcome, Outcome::Succeeded) {
-                return Ok(outcome);
+            match outcome {
+                Outcome::Succeeded => {
+                    remaining_forced.remove(step.id.as_str());
+                }
+                Outcome::Waiting { .. } => {
+                    remaining_forced.remove(&step.id);
+                    let pending: Vec<String> = remaining_forced.into_iter().collect();
+                    self.db.set_pending_steps(&self.run_id, &pending)?;
+                    return Ok(Outcome::Waiting { pending });
+                }
+                Outcome::Failed { .. } | Outcome::Aborted => {
+                    let pending: Vec<String> = remaining_forced.into_iter().collect();
+                    self.db.set_pending_steps(&self.run_id, &pending)?;
+                    return Ok(outcome);
+                }
             }
         }
+        self.db.set_pending_steps(&self.run_id, &[])?;
         Ok(Outcome::Succeeded)
     }
 
-    /// The top-level steps that a retry leaves alone: those that succeeded,
-    /// except `from_step` with its dependents, and steps older than a success of
-    /// a dependency (a previous retry was interrupted before reaching them).
-    fn skip_succeeded(&self, from_step: Option<&str>) -> Result<BTreeSet<&str>> {
-        // Per step: the position of its latest success and its latest status.
+    /// Returns `(skip, forced)` for top-level steps on retry or resume:
+    /// `skip` are steps left alone; `forced` are steps that must run (explicit
+    /// targets, their dependents, and incomplete or stale steps).
+    fn skip_succeeded(
+        &self,
+        from_step: Option<&str>,
+        include_skipped: bool,
+    ) -> Result<(BTreeSet<&str>, BTreeSet<&str>)> {
+        let deps: HashMap<&str, &[String]> = self
+            .spec
+            .steps
+            .iter()
+            .map(|s| (s.id.as_str(), s.depends.as_slice()))
+            .collect();
+        // Per step: the position of its latest meaningful completion and its latest status.
         let mut history: HashMap<String, (Option<usize>, String)> = HashMap::new();
         for (position, row) in self
             .db
@@ -428,13 +569,29 @@ impl<'a> Runner<'a> {
             if row.loop_id.is_some() {
                 continue;
             }
+            let advance = if row.status == SUCCEEDED {
+                true
+            } else if row.status == SKIPPED {
+                let (prev_pos, prev_status) = history
+                    .get(&row.step_id)
+                    .map(|(p, s)| (*p, s.as_str()))
+                    .unwrap_or((None, ""));
+                prev_status != SKIPPED
+                    || deps
+                        .get(row.step_id.as_str())
+                        .into_iter()
+                        .flat_map(|ds| ds.iter())
+                        .any(|d| history.get(d).and_then(|h| h.0) > prev_pos)
+            } else {
+                false
+            };
             let entry = history.entry(row.step_id).or_default();
-            if row.status == SUCCEEDED {
+            if advance {
                 entry.0 = Some(position);
             }
             entry.1 = row.status;
         }
-        let succeeded_at = |id: &str| history.get(id).and_then(|h| h.0);
+        let completed_at = |id: &str| history.get(id).and_then(|h| h.0);
 
         let mut forced = BTreeSet::new();
         let mut skip = BTreeSet::new();
@@ -447,21 +604,66 @@ impl<'a> Runner<'a> {
                         .loop_spec
                         .as_ref()
                         .is_some_and(|l| l.steps.iter().any(|c| c.id == target))
-            });
+            }) || self.pending_steps.contains(id);
             if targeted || step.depends.iter().any(|d| forced.contains(d.as_str())) {
                 forced.insert(id);
                 continue;
             }
-            let succeeded = history.get(id).is_some_and(|h| h.1 == SUCCEEDED);
+            let latest = history.get(id).map(|h| h.1.as_str());
             let stale = step
                 .depends
                 .iter()
-                .any(|d| succeeded_at(d) > succeeded_at(id));
-            if succeeded && !stale {
+                .any(|d| completed_at(d) > completed_at(id));
+            if latest == Some(SUCCEEDED) && !stale {
                 skip.insert(id);
+            } else if latest == Some(SKIPPED) && !stale {
+                if include_skipped {
+                    skip.insert(id);
+                }
+            } else {
+                forced.insert(id);
             }
         }
-        Ok(skip)
+        Ok((skip, forced))
+    }
+
+    fn run_wait(
+        &self,
+        step: &StepSpec,
+        wait: &WaitSpec,
+        loop_id: Option<&str>,
+        iteration: u32,
+    ) -> Result<Outcome> {
+        let loop_index = (iteration > 0).then_some(iteration);
+        if let Some(when) = &step.when
+            && !self.holds(when, loop_index)?
+        {
+            self.record_skipped(&step.id, loop_id, iteration)?;
+            return Ok(Outcome::Succeeded);
+        }
+        let prompt = match &wait.prompt {
+            Some(template) => {
+                let ctx = self.context(loop_index)?;
+                Some(interpolate(template, &ctx))
+            }
+            None => None,
+        };
+        let attempt = self.db.next_attempt(&self.run_id, &step.id, iteration)?;
+        self.db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: &self.run_id,
+                step_id: &step.id,
+                loop_id,
+                iteration,
+                attempt,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            prompt.as_deref(),
+        )?;
+        Ok(Outcome::Waiting {
+            pending: Vec::new(),
+        })
     }
 
     fn run_loop(&self, step: &StepSpec, body: &LoopSpec) -> Result<Outcome> {
@@ -475,12 +677,45 @@ impl<'a> Runner<'a> {
             return Ok(Outcome::Succeeded);
         }
         let row = self.insert_step_run(&step.id, None, 0, None)?;
-        match self.iterate(&step.id, body) {
+        self.finish_loop_iteration(row, self.iterate(&step.id, body, 1, &BTreeSet::new()))
+    }
+
+    fn resume_loop(&self, loop_id: &str, body: &LoopSpec, row: i64) -> Result<Outcome> {
+        let step_runs = self.db.list_step_runs(&self.run_id)?;
+        let child_rows: Vec<_> = match step_runs
+            .iter()
+            .rposition(|r| r.step_id == loop_id && r.loop_id.is_none())
+        {
+            Some(idx) => step_runs[idx + 1..]
+                .iter()
+                .filter(|r| r.loop_id.as_deref() == Some(loop_id))
+                .collect(),
+            None => Vec::new(),
+        };
+        let start_iter = child_rows.iter().map(|r| r.iteration).max().unwrap_or(1);
+        let done_in_start_iter: BTreeSet<String> = child_rows
+            .iter()
+            .filter(|r| r.iteration == start_iter && (r.status == SUCCEEDED || r.status == SKIPPED))
+            .map(|r| r.step_id.clone())
+            .collect();
+        self.finish_loop_iteration(
+            row,
+            self.iterate(loop_id, body, start_iter, &done_in_start_iter),
+        )
+    }
+
+    fn finish_loop_iteration(&self, row: i64, result: Result<Outcome>) -> Result<Outcome> {
+        match result {
+            Ok(Outcome::Waiting { pending }) => {
+                self.db.pause_step_run(row)?;
+                Ok(Outcome::Waiting { pending })
+            }
             Ok(outcome) => {
                 let (status, code) = match &outcome {
                     Outcome::Succeeded => (SUCCEEDED, Some(0)),
                     Outcome::Failed { exit_code, .. } => (FAILED, *exit_code),
                     Outcome::Aborted => (ABORTED, None),
+                    Outcome::Waiting { .. } => unreachable!(),
                 };
                 self.db.finish_step_run(row, status, code)?;
                 Ok(outcome)
@@ -492,7 +727,13 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn iterate(&self, loop_id: &str, body: &LoopSpec) -> Result<Outcome> {
+    fn iterate(
+        &self,
+        loop_id: &str,
+        body: &LoopSpec,
+        start_iter: u32,
+        done_in_start_iter: &BTreeSet<String>,
+    ) -> Result<Outcome> {
         let record = |iterations: u32, exhausted: bool| -> Result<()> {
             for (key, value) in [
                 ("iterations", iterations.to_string()),
@@ -504,13 +745,21 @@ impl<'a> Runner<'a> {
             Ok(())
         };
         let order = topo_order(&body.steps)?;
-        for iteration in 1..=body.max {
+        for iteration in start_iter..=body.max {
             for &i in &order {
                 if stop_requested() {
                     return Ok(Outcome::Aborted);
                 }
-                let task = Task::from_step(&body.steps[i], Some(loop_id), iteration);
-                let outcome = self.run_task(&task)?;
+                let child = &body.steps[i];
+                if iteration == start_iter && done_in_start_iter.contains(&child.id) {
+                    continue;
+                }
+                let outcome = if let Some(wait) = &child.wait {
+                    self.run_wait(child, wait, Some(loop_id), iteration)?
+                } else {
+                    let task = Task::from_step(child, Some(loop_id), iteration);
+                    self.run_task(&task)?
+                };
                 if matches!(outcome, Outcome::Failed { .. }) {
                     record(iteration, false)?;
                 }
@@ -629,6 +878,7 @@ impl<'a> Runner<'a> {
             Outcome::Succeeded => (SUCCEEDED, Some(0)),
             Outcome::Failed { exit_code, .. } => (FAILED, *exit_code),
             Outcome::Aborted => (ABORTED, None),
+            Outcome::Waiting { .. } => unreachable!("run_task does not return Waiting"),
         };
         self.db.finish_step_run(row, status, code)?;
         Ok(outcome)
@@ -636,7 +886,7 @@ impl<'a> Runner<'a> {
 
     fn working_dir(&self, step: Option<&str>, ctx: &EvalContext) -> Result<PathBuf> {
         let mut dir = match self.workflow_path.parent() {
-            Some(parent) if self.workflow_path.is_file() => parent.to_path_buf(),
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => std::env::current_dir()?,
         };
         // A relative directory builds on the less specific one.
@@ -646,6 +896,9 @@ impl<'a> Runner<'a> {
         {
             let next = interpolate(next, ctx);
             dir = dir.join(db::expand_tilde(Path::new(&next))?);
+        }
+        if !dir.is_dir() {
+            bail!("working directory {} does not exist", dir.display());
         }
         Ok(dir)
     }

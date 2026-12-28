@@ -20,7 +20,7 @@ runs(run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_y
      started_at TEXT, finished_at TEXT)
 
 step_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
-          iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
+          iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER, prompt TEXT,
           stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT)
 
 outputs(run_id TEXT, step_id TEXT, iteration INTEGER, key TEXT, value TEXT,
@@ -72,7 +72,7 @@ on_exit:
 Top-level keys: `name`, `description`, `shell`, `working_dir`, `params`, `env`, `steps`, `on_exit`.
 Params are passed with `--param k=v` or `-- k=v`.
 
-Step keys: `id`, `depends`, `working_dir`, `env`, `when`, and either `run` (with optional `outputs`) or `loop`.
+Step keys: `id`, `depends`, `working_dir`, `env`, `when`, and one of `run` (with optional `outputs`), `loop`, or `wait` (`wait: true` or `wait: { prompt: "..." }`).
 
 ### Outputs
 - Every step gets `$RD_OUTPUT_FILE`; its `key=value` lines are ingested automatically.
@@ -101,6 +101,16 @@ multi-step loop.
 - `${<step>.output.<key>}` is the latest recorded value for `<step>`: iteration `i` sees the outputs of
   iteration `i-1`, iteration 1 sees `""`, and steps after the loop see those of the final iteration.
 
+### Wait steps
+`wait: true` or `wait: { prompt: "..." }` pauses the run in the `waiting` state with no running
+process and without running `on_exit`. `${...}` expressions in `prompt` are interpolated when the
+step is reached.
+- `rd respond <run-id> [--step <id>] [--wait-id <id>] [--output k=v]... [--detach]` records any `--output` values on
+  the waiting step, marks it `succeeded`, and resumes downstream steps (which read
+  `${<step_id>.output.<key>}` normally). When passing untrusted response values to shell commands,
+  bind them via step `env:` (e.g. `CHOICE: ${decide.output.choice}`) and reference `"$CHOICE"` in
+  `run:` rather than interpolating directly into shell source.
+
 ### `on_exit`
 A list of cleanup steps, guaranteed to run on success, failure or `rd stop`.
 
@@ -111,14 +121,17 @@ A list of cleanup steps, guaranteed to run on success, failure or `rd stop`.
   anything is spawned. `--detach` runs in a new OS session (`setsid`), confirms that the run record
   exists and returns `{ run_id, pid, status }` immediately.
 - `rd status <run-id>` - exits 0 whatever the run's state. Reports the run status
-  (`running | succeeded | failed | aborted`), per-step status and exit codes, loop iteration, outputs
+  (`running | waiting | succeeded | failed | aborted`), per-step status and exit codes, loop iteration, outputs
   and log paths.
 - `rd list [--status S]`
 - `rd logs <run-id> [--step <id>]`
-- `rd stop <run-id>` - terminates the active process group cleanly and runs `on_exit`.
+- `rd stop <run-id>` - terminates the active process group cleanly (or aborts a `waiting` run) and runs `on_exit`.
 - `rd retry <run-id> [--step <id>] [--detach]` - skips steps that already succeeded, keeps their outputs
   and re-runs from the failed or interrupted step. Refuses `running` and `succeeded` runs.
-- Foreground `rd start` and `rd retry` exit 0 if the run `succeeded`, non-zero if it `failed` or was `aborted`.
+- `rd respond <run-id> [--step <id>] [--wait-id <id>] [--output k=v]... [--detach]` - supplies outputs to a `waiting`
+  step, marks it `succeeded`, and resumes the run.
+- Foreground `rd start`, `rd retry`, and `rd respond` exit 0 if the run `succeeded` or paused in
+  `waiting`, non-zero if it `failed` or was `aborted`.
 
 ## Engineering
 Rust stable, edition 2024. `rusqlite` (bundled), `clap` derive, `serde`. Errors are clear and actionable.
