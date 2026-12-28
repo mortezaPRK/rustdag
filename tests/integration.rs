@@ -689,32 +689,25 @@ steps:
   - id: opt
     when: ${params.run_opt} == 'yes'
     run: echo opt >> opt.txt
-  - id: gate
-    depends: [opt]
-    wait: true
   - id: expensive
     depends: [opt]
     run: echo ran >> expensive.txt
-  - id: end
-    depends: [expensive]
-    run: |
-      if [ ! -f allow-end ]; then
-        touch allow-end
-        exit 1
-      fi
+  - id: gate
+    depends: [opt]
+    wait: true
 "#,
     );
 
     let s1 = sandbox.json(&["start", "skip-wait.yaml", "--run-id", "skip-w"]);
     assert_eq!(s1["status"], "waiting");
-
-    let r1 = sandbox.rd(&["respond", "skip-w"]);
-    assert!(!r1.status.success(), "{}", describe(&r1));
-    assert_eq!(sandbox.status("skip-w")["status"], "failed");
     assert_eq!(sandbox.read("expensive.txt"), "ran\n");
 
-    // Retry re-evaluates `opt` (recording a second consecutive `skipped` row)
-    // and pauses at `gate` before reaching `expensive`.
+    // Abort while `gate` is waiting so plain `retry` must pause at `gate` again.
+    let stopped = sandbox.json(&["stop", "skip-w"]);
+    assert_eq!(stopped["status"], "aborted");
+
+    // Retry re-evaluates `opt` (recording a second consecutive `skipped` row),
+    // skips `expensive`, and pauses at `gate`.
     let retried = sandbox.json(&["retry", "skip-w"]);
     assert_eq!(retried["status"], "waiting");
 
@@ -725,4 +718,367 @@ steps:
     let st = sandbox.status("skip-w");
     assert_eq!(step_rows(&st, "opt").len(), 2);
     assert_eq!(step_rows(&st, "expensive").len(), 1);
+}
+
+#[test]
+fn retry_step_preserves_pending_targets_across_wait_pause() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "pending-retry.yaml",
+        r#"
+params:
+  run_opt:
+    default: "no"
+steps:
+  - id: opt
+    when: ${params.run_opt} == 'yes'
+    run: echo opt >> opt.txt
+  - id: gate
+    depends: [opt]
+    wait: true
+  - id: expensive
+    depends: [opt]
+    run: echo ran >> expensive.txt
+  - id: end
+    depends: [gate, expensive]
+    run: |
+      if [ ! -f allow-end ]; then
+        touch allow-end
+        exit 1
+      fi
+"#,
+    );
+
+    let s1 = sandbox.json(&["start", "pending-retry.yaml", "--run-id", "pend"]);
+    assert_eq!(s1["status"], "waiting");
+
+    let r1 = sandbox.rd(&["respond", "pend"]);
+    assert!(!r1.status.success(), "{}", describe(&r1));
+    assert_eq!(sandbox.status("pend")["status"], "failed");
+    assert_eq!(sandbox.read("expensive.txt"), "ran\n");
+
+    // Explicit `retry --step opt` pauses at `gate` before reaching `expensive`.
+    let retried = sandbox.json(&["retry", "pend", "--step", "opt"]);
+    assert_eq!(retried["status"], "waiting");
+
+    // Resuming must remember that `expensive` was forced by `--step opt` and re-run it.
+    let r2 = sandbox.json(&["respond", "pend"]);
+    assert_eq!(r2["status"], "succeeded");
+    assert_eq!(sandbox.read("expensive.txt"), "ran\nran\n");
+    let st = sandbox.status("pend");
+    assert_eq!(step_rows(&st, "expensive").len(), 2);
+}
+
+#[test]
+fn repeated_skip_after_rebuilt_dependency_does_not_reset_wait_response() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "rebuilt-skip.yaml",
+        r#"
+params:
+  run_opt:
+    default: "no"
+steps:
+  - id: build
+    run: echo built >> build.txt
+  - id: optional
+    depends: [build]
+    when: ${params.run_opt} == 'yes'
+    run: echo opt >> opt.txt
+  - id: approve
+    depends: [optional]
+    wait: true
+  - id: tail
+    depends: [approve]
+    run: |
+      echo tail >> tail.txt
+      if [ ! -f allow-tail ]; then
+        touch allow-tail
+        exit 1
+      fi
+"#,
+    );
+
+    let s1 = sandbox.json(&["start", "rebuilt-skip.yaml", "--run-id", "rebuilt"]);
+    assert_eq!(s1["status"], "waiting");
+
+    let r1 = sandbox.rd(&["respond", "rebuilt"]);
+    assert!(!r1.status.success(), "{}", describe(&r1));
+    assert_eq!(sandbox.status("rebuilt")["status"], "failed");
+
+    // Retry from `build` re-runs `build`, records a second `skipped` row for `optional`,
+    // and pauses at `approve`.
+    let retried = sandbox.json(&["retry", "rebuilt", "--step", "build"]);
+    assert_eq!(retried["status"], "waiting");
+
+    // Responding must complete `approve` and run `tail` without re-pausing at `approve`.
+    let r2 = sandbox.json(&["respond", "rebuilt"]);
+    assert_eq!(r2["status"], "succeeded");
+    assert_eq!(sandbox.read("build.txt"), "built\nbuilt\n");
+    assert_eq!(sandbox.read("tail.txt"), "tail\ntail\n");
+    let st = sandbox.status("rebuilt");
+    assert_eq!(step_rows(&st, "approve").len(), 2);
+    assert_eq!(step_status(&st, "approve"), "succeeded");
+}
+
+#[test]
+fn plain_retry_does_not_rerun_succeeded_descendants_of_unchanged_skip() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "plain-skip.yaml",
+        r#"
+params:
+  run_opt:
+    default: "no"
+steps:
+  - id: opt
+    when: ${params.run_opt} == 'yes'
+    run: echo opt >> opt.txt
+  - id: expensive
+    depends: [opt]
+    run: echo ran >> expensive.txt
+  - id: end
+    depends: [expensive]
+    run: |
+      echo end >> end.txt
+      if [ ! -f allow-end ]; then
+        touch allow-end
+        exit 1
+      fi
+"#,
+    );
+
+    let s1 = sandbox.rd(&["start", "plain-skip.yaml", "--run-id", "plain-skip"]);
+    assert!(!s1.status.success(), "{}", describe(&s1));
+    assert_eq!(sandbox.status("plain-skip")["status"], "failed");
+    assert_eq!(sandbox.read("expensive.txt"), "ran\n");
+
+    // Plain `retry` re-evaluates `opt` (still skipped) but does NOT re-run `expensive`.
+    let retried = sandbox.json(&["retry", "plain-skip"]);
+    assert_eq!(retried["status"], "succeeded");
+    assert_eq!(sandbox.read("expensive.txt"), "ran\n");
+    assert_eq!(sandbox.read("end.txt"), "end\nend\n");
+    let st = sandbox.status("plain-skip");
+    assert_eq!(step_rows(&st, "expensive").len(), 1);
+    assert_eq!(step_rows(&st, "end").len(), 2);
+}
+
+#[test]
+fn respond_wait_id_rejects_stale_wait_generation() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "loop-wait-id.yaml",
+        r#"
+steps:
+  - id: review
+    loop:
+      max: 3
+      until: ${gate.output.done} == 'yes'
+      steps:
+        - id: gate
+          wait: { prompt: "iter ${loop.index}" }
+"#,
+    );
+
+    let s1 = sandbox.json(&["start", "loop-wait-id.yaml", "--run-id", "wid"]);
+    assert_eq!(s1["status"], "waiting");
+
+    let st1 = sandbox.status("wid");
+    let id1 = step_rows(&st1, "gate")[0]["id"].as_i64().unwrap();
+    let id1_str = id1.to_string();
+
+    // Respond to iteration 1 using its exact wait_id; loop advances to iteration 2.
+    let r1 = sandbox.json(&[
+        "respond",
+        "wid",
+        "--wait-id",
+        &id1_str,
+        "--output",
+        "done=no",
+    ]);
+    assert_eq!(r1["status"], "waiting");
+
+    let st2 = sandbox.status("wid");
+    let gate_rows = step_rows(&st2, "gate");
+    assert_eq!(gate_rows.len(), 2);
+    assert_eq!(gate_rows[1]["status"], "waiting");
+    let id2 = gate_rows[1]["id"].as_i64().unwrap();
+    assert_ne!(id1, id2);
+
+    // Re-submitting stale --wait-id <id1> must fail and NOT approve iteration 2.
+    let stale = sandbox.rd(&[
+        "respond",
+        "wid",
+        "--wait-id",
+        &id1_str,
+        "--output",
+        "done=yes",
+    ]);
+    assert!(!stale.status.success(), "{}", describe(&stale));
+    let stderr = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        stderr.contains(&format!("wait step id {id1} is not waiting")),
+        "{stderr}"
+    );
+    let st_after_stale = sandbox.status("wid");
+    assert_eq!(st_after_stale["status"], "waiting");
+    assert_eq!(step_rows(&st_after_stale, "gate")[1]["status"], "waiting");
+
+    // Responding with iteration 2's --wait-id succeeds.
+    let id2_str = id2.to_string();
+    let r2 = sandbox.json(&[
+        "respond",
+        "wid",
+        "--wait-id",
+        &id2_str,
+        "--output",
+        "done=yes",
+    ]);
+    assert_eq!(r2["status"], "succeeded");
+}
+
+#[test]
+fn pending_retry_targets_survive_stop_and_subsequent_retry() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "pending-stop.yaml",
+        r#"
+params:
+  run_opt:
+    default: "no"
+steps:
+  - id: opt
+    when: ${params.run_opt} == 'yes'
+    run: echo opt >> opt.txt
+  - id: gate
+    depends: [opt]
+    wait: true
+  - id: expensive
+    depends: [opt]
+    run: echo ran >> expensive.txt
+  - id: end
+    depends: [gate, expensive]
+    run: |
+      if [ ! -f allow-end ]; then
+        touch allow-end
+        exit 1
+      fi
+"#,
+    );
+
+    let s1 = sandbox.json(&["start", "pending-stop.yaml", "--run-id", "pstop"]);
+    assert_eq!(s1["status"], "waiting");
+
+    let r1 = sandbox.rd(&["respond", "pstop"]);
+    assert!(!r1.status.success(), "{}", describe(&r1));
+    assert_eq!(sandbox.status("pstop")["status"], "failed");
+    assert_eq!(sandbox.read("expensive.txt"), "ran\n");
+
+    // Explicit `retry --step opt` pauses at `gate`, leaving `expensive` pending.
+    let retried = sandbox.json(&["retry", "pstop", "--step", "opt"]);
+    assert_eq!(retried["status"], "waiting");
+
+    // Stop while waiting; `pending_steps` must be preserved across abort.
+    let stopped = sandbox.json(&["stop", "pstop"]);
+    assert_eq!(stopped["status"], "aborted");
+
+    // Plain `rd retry` pauses at `gate` again while keeping `expensive` pending.
+    let retried2 = sandbox.json(&["retry", "pstop"]);
+    assert_eq!(retried2["status"], "waiting");
+
+    // Resuming must still re-run `expensive`.
+    let r2 = sandbox.json(&["respond", "pstop"]);
+    assert_eq!(r2["status"], "succeeded");
+    assert_eq!(sandbox.read("expensive.txt"), "ran\nran\n");
+    let st = sandbox.status("pstop");
+    assert_eq!(step_rows(&st, "expensive").len(), 2);
+}
+
+#[test]
+fn respond_fails_when_workflow_directory_deleted_while_waiting() {
+    let sandbox = Sandbox::new();
+    let sub = sandbox.file("sub");
+    let other = sandbox.file("other");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    sandbox.write(
+        "sub/flow.yaml",
+        r#"
+steps:
+  - id: gate
+    wait: true
+  - id: after
+    depends: [gate]
+    run: pwd > where.txt
+"#,
+    );
+
+    let started = sandbox.json(&["start", "sub/flow.yaml", "--run-id", "del-dir"]);
+    assert_eq!(started["status"], "waiting");
+
+    std::fs::remove_dir_all(&sub).unwrap();
+
+    // Run `rd respond` from a different directory; it must fail instead of using responder's cwd.
+    let out = sandbox
+        .command(env!("CARGO_BIN_EXE_rd"))
+        .current_dir(&other)
+        .arg("--db")
+        .arg(sandbox.file("rd.db"))
+        .args(["respond", "del-dir"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(!other.join("where.txt").exists());
+    let st = sandbox.status("del-dir");
+    assert_eq!(st["status"], "failed");
+    let err = st["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("working directory") && err.contains("does not exist"),
+        "{err}"
+    );
+}
+
+#[test]
+fn completed_pending_steps_do_not_rerun_after_on_exit_failure() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "pending-onexit.yaml",
+        r#"
+steps:
+  - id: approve1
+    wait: true
+  - id: approve2
+    depends: [approve1]
+    wait: true
+  - id: deploy
+    depends: [approve2]
+    run: echo deployed >> deploy.log
+on_exit:
+  - id: cleanup
+    run: |
+      if [ ! -f cleanup-ok ]; then
+        touch cleanup-ok
+        exit 1
+      fi
+"#,
+    );
+
+    let s1 = sandbox.json(&["start", "pending-onexit.yaml", "--run-id", "pon"]);
+    assert_eq!(s1["status"], "waiting");
+
+    let r1 = sandbox.json(&["respond", "pon"]);
+    assert_eq!(r1["status"], "waiting");
+
+    // Responding to approve2 runs `deploy`, then `on_exit` fails on its first run.
+    let r2 = sandbox.rd(&["respond", "pon"]);
+    assert!(!r2.status.success(), "{}", describe(&r2));
+    assert_eq!(sandbox.status("pon")["status"], "failed");
+    assert_eq!(sandbox.read("deploy.log"), "deployed\n");
+
+    // Plain `rd retry` re-runs `on_exit` (which now succeeds) without re-running `deploy`.
+    let retried = sandbox.json(&["retry", "pon"]);
+    assert_eq!(retried["status"], "succeeded");
+    assert_eq!(sandbox.read("deploy.log"), "deployed\n");
+    let st = sandbox.status("pon");
+    assert_eq!(step_rows(&st, "deploy").len(), 1);
 }

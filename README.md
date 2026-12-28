@@ -27,7 +27,7 @@ rd list [--status running|waiting|succeeded|failed|aborted]
 rd logs <run-id> [--step <id>]
 rd stop <run-id>
 rd retry <run-id> [--step <id>] [--detach]
-rd respond <run-id> [--step <id>] [--output k=v]... [--detach]
+rd respond <run-id> [--step <id>] [--wait-id <id>] [--output k=v]... [--detach]
 ```
 
 The database is `~/.local/share/rustdag/rustdag.db`; override it with `--db` or `RUSTDAG_DB`.

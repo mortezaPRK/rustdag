@@ -105,7 +105,7 @@ multi-step loop.
 `wait: true` or `wait: { prompt: "..." }` pauses the run in the `waiting` state with no running
 process and without running `on_exit`. `${...}` expressions in `prompt` are interpolated when the
 step is reached.
-- `rd respond <run-id> [--step <id>] [--output k=v]... [--detach]` records any `--output` values on
+- `rd respond <run-id> [--step <id>] [--wait-id <id>] [--output k=v]... [--detach]` records any `--output` values on
   the waiting step, marks it `succeeded`, and resumes downstream steps (which read
   `${<step_id>.output.<key>}` normally). When passing untrusted response values to shell commands,
   bind them via step `env:` (e.g. `CHOICE: ${decide.output.choice}`) and reference `"$CHOICE"` in
@@ -128,7 +128,7 @@ A list of cleanup steps, guaranteed to run on success, failure or `rd stop`.
 - `rd stop <run-id>` - terminates the active process group cleanly (or aborts a `waiting` run) and runs `on_exit`.
 - `rd retry <run-id> [--step <id>] [--detach]` - skips steps that already succeeded, keeps their outputs
   and re-runs from the failed or interrupted step. Refuses `running` and `succeeded` runs.
-- `rd respond <run-id> [--step <id>] [--output k=v]... [--detach]` - supplies outputs to a `waiting`
+- `rd respond <run-id> [--step <id>] [--wait-id <id>] [--output k=v]... [--detach]` - supplies outputs to a `waiting`
   step, marks it `succeeded`, and resumes the run.
 - Foreground `rd start`, `rd retry`, and `rd respond` exit 0 if the run `succeeded` or paused in
   `waiting`, non-zero if it `failed` or was `aborted`.

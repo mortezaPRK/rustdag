@@ -10,11 +10,14 @@ use serde::Serialize;
 
 use crate::spec::WorkflowSpec;
 
+const SCHEMA_VERSION: i64 = 3;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs(
     run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
     params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
-    started_at TEXT, finished_at TEXT);
+    started_at TEXT, finished_at TEXT, pending_steps TEXT,
+    generation INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS step_runs(
     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
     iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
@@ -48,6 +51,10 @@ pub struct RunRecord {
     pub error: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    #[serde(skip)]
+    pub pending_steps_json: Option<String>,
+    #[serde(skip)]
+    pub generation: i64,
 }
 
 pub struct NewRun<'a> {
@@ -61,6 +68,7 @@ pub struct NewRun<'a> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StepRun {
+    pub id: i64,
     pub step_id: String,
     pub loop_id: Option<String>,
     /// 1-based inside a loop, 0 outside.
@@ -124,7 +132,8 @@ fn check_run_id(run_id: &str) -> Result<()> {
 }
 
 const RUN_COLUMNS: &str = "run_id, workflow_name, workflow_path, workflow_yaml, params_json, \
-                           status, pid, exit_code, error, started_at, finished_at";
+                           status, pid, exit_code, error, started_at, finished_at, pending_steps, \
+                           generation";
 
 fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
@@ -139,7 +148,131 @@ fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
         error: row.get(8)?,
         started_at: row.get(9)?,
         finished_at: row.get(10)?,
+        pending_steps_json: row.get(11)?,
+        generation: row.get(12)?,
     })
+}
+
+fn get_run_on_conn(conn: &Connection, run_id: &str) -> Result<RunRecord> {
+    conn.query_row(
+        &format!("SELECT {RUN_COLUMNS} FROM runs WHERE run_id = ?1"),
+        [run_id],
+        run_from_row,
+    )
+    .optional()?
+    .with_context(|| format!("run `{run_id}` not found"))
+}
+
+struct WaitingRow {
+    id: i64,
+    step_id: String,
+    loop_id: Option<String>,
+    iteration: u32,
+}
+
+fn waiting_leaves(conn: &Connection, run_id: &str) -> Result<Vec<WaitingRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, step_id, loop_id, iteration FROM step_runs
+         WHERE run_id = ?1 AND status = ?2 ORDER BY id",
+    )?;
+    let waiting: Vec<WaitingRow> = stmt
+        .query_map((run_id, WAITING), |row| {
+            Ok(WaitingRow {
+                id: row.get(0)?,
+                step_id: row.get(1)?,
+                loop_id: row.get(2)?,
+                iteration: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let parent_loops: BTreeSet<String> = waiting.iter().filter_map(|r| r.loop_id.clone()).collect();
+    Ok(waiting
+        .into_iter()
+        .filter(|r| !parent_loops.contains(&r.step_id))
+        .collect())
+}
+
+fn select_waiting_leaf(
+    conn: &Connection,
+    run_id: &str,
+    step: Option<&str>,
+    wait_id: Option<i64>,
+) -> Result<WaitingRow> {
+    let run = get_run_on_conn(conn, run_id)?;
+    if run.status != WAITING {
+        bail!(
+            "cannot respond to run `{run_id}`: it is {}, not waiting",
+            run.status
+        );
+    }
+
+    let leaves = waiting_leaves(conn, run_id)?;
+
+    if let Some(expected) = wait_id {
+        match leaves.into_iter().find(|r| r.id == expected) {
+            Some(row) => {
+                if let Some(target) = step
+                    && row.step_id != target
+                {
+                    if !WorkflowSpec::parse(&run.workflow_yaml)?.has_step(target) {
+                        bail!("run `{run_id}` has no step `{target}`");
+                    }
+                    bail!(
+                        "wait step id {expected} is for step `{}`, not `{target}` in run `{run_id}`",
+                        row.step_id
+                    );
+                }
+                Ok(row)
+            }
+            None => {
+                if let Some(target) = step
+                    && !WorkflowSpec::parse(&run.workflow_yaml)?.has_step(target)
+                {
+                    bail!("run `{run_id}` has no step `{target}`");
+                }
+                bail!("wait step id {expected} is not waiting in run `{run_id}`");
+            }
+        }
+    } else {
+        match step {
+            Some(target) => match leaves.into_iter().find(|r| r.step_id == target) {
+                Some(row) => Ok(row),
+                None => {
+                    if !WorkflowSpec::parse(&run.workflow_yaml)?.has_step(target) {
+                        bail!("run `{run_id}` has no step `{target}`");
+                    }
+                    bail!("step `{target}` is not waiting in run `{run_id}`");
+                }
+            },
+            None => match leaves.len() {
+                0 => bail!("run `{run_id}` has no waiting step"),
+                1 => Ok(leaves.into_iter().next().unwrap()),
+                _ => bail!("run `{run_id}` has multiple waiting steps; specify --step <id>"),
+            },
+        }
+    }
+}
+
+fn ensure_column(tx: &Transaction, table: &str, column: &str, col_type: &str) -> Result<()> {
+    let has_col = {
+        let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(1)? == column {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_col {
+        tx.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub struct Db {
@@ -165,39 +298,38 @@ impl Db {
     fn connect(path: &Path) -> Result<Connection> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_millis(5000))?;
-        // Switching to WAL can report "busy" without waiting when several
-        // processes open a new database at once.
-        let mut attempts = 0;
-        loop {
-            match conn.pragma_update(None, "journal_mode", "WAL") {
-                Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
-                    attempts += 1;
-                    if attempts == 500 {
-                        return Err(e.into());
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if mode.eq_ignore_ascii_case("wal") && version == SCHEMA_VERSION {
+            return Ok(conn);
+        }
+
+        if !mode.eq_ignore_ascii_case("wal") {
+            // Switching to WAL can report "busy" without waiting when several
+            // processes open a new database at once.
+            let mut attempts = 0;
+            loop {
+                match conn.pragma_update(None, "journal_mode", "WAL") {
+                    Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                        attempts += 1;
+                        if attempts == 500 {
+                            return Err(e.into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    result => break result?,
                 }
-                result => break result?,
             }
         }
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
-        let has_prompt = {
-            let mut stmt = tx.prepare("PRAGMA table_info(step_runs)")?;
-            let mut rows = stmt.query([])?;
-            let mut found = false;
-            while let Some(row) = rows.next()? {
-                if row.get::<_, String>(1)? == "prompt" {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        if !has_prompt {
-            tx.execute("ALTER TABLE step_runs ADD COLUMN prompt TEXT", [])?;
-        }
+        ensure_column(&tx, "step_runs", "prompt", "TEXT")?;
+        ensure_column(&tx, "runs", "pending_steps", "TEXT")?;
+        ensure_column(&tx, "runs", "generation", "INTEGER NOT NULL DEFAULT 1")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(conn)
     }
@@ -246,14 +378,7 @@ impl Db {
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<RunRecord> {
-        self.conn
-            .query_row(
-                &format!("SELECT {RUN_COLUMNS} FROM runs WHERE run_id = ?1"),
-                [run_id],
-                run_from_row,
-            )
-            .optional()?
-            .with_context(|| format!("run `{run_id}` not found"))
+        get_run_on_conn(&self.conn, run_id)
     }
 
     /// Runs, newest first.
@@ -266,24 +391,81 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn update_run_pid(&self, run_id: &str, pid: u32) -> Result<()> {
+    pub fn transfer_run_pid(
+        &self,
+        run_id: &str,
+        generation: i64,
+        expected_pid: u32,
+        new_pid: u32,
+    ) -> Result<bool> {
         self.write(|conn| {
-            let changed =
-                conn.execute("UPDATE runs SET pid = ?2 WHERE run_id = ?1", (run_id, pid))?;
+            let changed = conn.execute(
+                "UPDATE runs SET pid = ?3
+                 WHERE run_id = ?1 AND status = ?2 AND pid = ?4 AND generation = ?5",
+                (run_id, RUNNING, new_pid, expected_pid, generation),
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn claim_dead_run_for_stop(
+        &self,
+        run_id: &str,
+        generation: i64,
+        expected_pid: Option<u32>,
+        new_pid: u32,
+    ) -> Result<bool> {
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE runs SET pid = ?3
+                 WHERE run_id = ?1 AND status = ?2 AND pid IS ?4 AND generation = ?5",
+                (run_id, RUNNING, new_pid, expected_pid, generation),
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn claim_exec_pid(
+        &self,
+        run_id: &str,
+        generation: i64,
+        owner_pid: Option<u32>,
+        my_pid: u32,
+    ) -> Result<bool> {
+        self.write(|conn| match owner_pid {
+            Some(parent_pid) => {
+                let changed = conn.execute(
+                    "UPDATE runs SET pid = ?3
+                     WHERE run_id = ?1 AND status = ?2 AND (pid = ?3 OR pid = ?4) AND generation = ?5",
+                    (run_id, RUNNING, my_pid, parent_pid, generation),
+                )?;
+                Ok(changed > 0)
+            }
+            None => {
+                let matched: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM runs
+                     WHERE run_id = ?1 AND status = ?2 AND pid = ?3 AND generation = ?4",
+                    (run_id, RUNNING, my_pid, generation),
+                    |row| row.get(0),
+                )?;
+                Ok(matched > 0)
+            }
+        })
+    }
+
+    pub fn set_pending_steps(&self, run_id: &str, pending_steps: &[String]) -> Result<()> {
+        let pending = (!pending_steps.is_empty())
+            .then(|| serde_json::to_string(pending_steps))
+            .transpose()?;
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE runs SET pending_steps = ?2 WHERE run_id = ?1",
+                (run_id, pending),
+            )?;
             if changed == 0 {
                 bail!("run `{run_id}` not found");
             }
             Ok(())
-        })
-    }
-
-    pub fn transfer_run_pid(&self, run_id: &str, expected_pid: u32, new_pid: u32) -> Result<bool> {
-        self.write(|conn| {
-            let changed = conn.execute(
-                "UPDATE runs SET pid = ?3 WHERE run_id = ?1 AND status = ?2 AND pid = ?4",
-                (run_id, RUNNING, new_pid, expected_pid),
-            )?;
-            Ok(changed > 0)
         })
     }
 
@@ -293,17 +475,26 @@ impl Db {
         status: &str,
         exit_code: Option<i32>,
         error: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<RunRecord> {
         self.write(|conn| {
+            let finished_at = now();
             let changed = conn.execute(
-                "UPDATE runs SET status = ?2, exit_code = ?3, error = ?4, finished_at = ?5
+                "UPDATE runs SET status = ?2, exit_code = ?3, error = ?4, finished_at = ?5,
+                     pending_steps = CASE WHEN ?2 = ?6 THEN NULL ELSE pending_steps END
                  WHERE run_id = ?1",
-                (run_id, status, exit_code, error, now()),
+                (run_id, status, exit_code, error, &finished_at, SUCCEEDED),
             )?;
             if changed == 0 {
                 bail!("run `{run_id}` not found");
             }
-            Ok(())
+            if status == FAILED || status == ABORTED {
+                conn.execute(
+                    "UPDATE step_runs SET status = ?2, finished_at = ?3
+                     WHERE run_id = ?1 AND status IN (?4, ?5)",
+                    (run_id, ABORTED, &finished_at, RUNNING, WAITING),
+                )?;
+            }
+            self.get_run(run_id)
         })
     }
 
@@ -341,17 +532,20 @@ impl Db {
         })
     }
 
-    pub fn pause_run(&self, run_id: &str) -> Result<()> {
+    pub fn pause_run(&self, run_id: &str, pending_steps: &[String]) -> Result<RunRecord> {
+        let pending = (!pending_steps.is_empty())
+            .then(|| serde_json::to_string(pending_steps))
+            .transpose()?;
         self.write(|conn| {
             let changed = conn.execute(
-                "UPDATE runs SET status = ?2, pid = NULL, finished_at = NULL
+                "UPDATE runs SET status = ?2, pid = NULL, finished_at = NULL, pending_steps = ?3
                  WHERE run_id = ?1",
-                (run_id, WAITING),
+                (run_id, WAITING, pending),
             )?;
             if changed == 0 {
                 bail!("run `{run_id}` not found");
             }
-            Ok(())
+            self.get_run(run_id)
         })
     }
 
@@ -395,16 +589,17 @@ impl Db {
     }
 
     pub fn find_running_loop_step_run(&self, run_id: &str, step_id: &str) -> Result<Option<i64>> {
-        Ok(self
+        let latest: Option<(i64, String)> = self
             .conn
             .query_row(
-                "SELECT id FROM step_runs
-                 WHERE run_id = ?1 AND step_id = ?2 AND loop_id IS NULL AND status = ?3
+                "SELECT id, status FROM step_runs
+                 WHERE run_id = ?1 AND step_id = ?2 AND loop_id IS NULL
                  ORDER BY id DESC LIMIT 1",
-                (run_id, step_id, RUNNING),
-                |row| row.get(0),
+                (run_id, step_id),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?)
+            .optional()?;
+        Ok(latest.and_then(|(id, status)| (status == RUNNING).then_some(id)))
     }
 
     pub fn finish_step_run(&self, id: i64, status: &str, exit_code: Option<i32>) -> Result<()> {
@@ -417,6 +612,37 @@ impl Db {
             if changed == 0 {
                 bail!("step run {id} not found");
             }
+            if status == SUCCEEDED || status == SKIPPED {
+                let (run_id, step_id, loop_id): (String, String, Option<String>) = conn.query_row(
+                    "SELECT run_id, step_id, loop_id FROM step_runs WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                if loop_id.is_none() {
+                    let pending_json: Option<String> = conn
+                        .query_row(
+                            "SELECT pending_steps FROM runs WHERE run_id = ?1",
+                            [&run_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    if let Some(json) = pending_json {
+                        let mut pending: Vec<String> = serde_json::from_str(&json)?;
+                        let before = pending.len();
+                        pending.retain(|s| s != &step_id);
+                        if pending.len() != before {
+                            let updated = (!pending.is_empty())
+                                .then(|| serde_json::to_string(&pending))
+                                .transpose()?;
+                            conn.execute(
+                                "UPDATE runs SET pending_steps = ?2 WHERE run_id = ?1",
+                                (&run_id, updated),
+                            )?;
+                        }
+                    }
+                }
+            }
             Ok(())
         })
     }
@@ -424,23 +650,24 @@ impl Db {
     /// Step runs in the order they started.
     pub fn list_step_runs(&self, run_id: &str) -> Result<Vec<StepRun>> {
         let mut stmt = self.conn.prepare(
-            "SELECT step_id, loop_id, iteration, attempt, status, exit_code,
+            "SELECT id, step_id, loop_id, iteration, attempt, status, exit_code,
                     stdout_path, stderr_path, started_at, finished_at, prompt
              FROM step_runs WHERE run_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([run_id], |row| {
             Ok(StepRun {
-                step_id: row.get(0)?,
-                loop_id: row.get(1)?,
-                iteration: row.get(2)?,
-                attempt: row.get(3)?,
-                status: row.get(4)?,
-                exit_code: row.get(5)?,
-                stdout_path: row.get(6)?,
-                stderr_path: row.get(7)?,
-                started_at: row.get(8)?,
-                finished_at: row.get(9)?,
-                prompt: row.get(10)?,
+                id: row.get(0)?,
+                step_id: row.get(1)?,
+                loop_id: row.get(2)?,
+                iteration: row.get(3)?,
+                attempt: row.get(4)?,
+                status: row.get(5)?,
+                exit_code: row.get(6)?,
+                stdout_path: row.get(7)?,
+                stderr_path: row.get(8)?,
+                started_at: row.get(9)?,
+                finished_at: row.get(10)?,
+                prompt: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -488,11 +715,12 @@ impl Db {
         })
     }
 
-    pub fn claim_waiting_for_stop(&self, run_id: &str, pid: u32) -> Result<bool> {
+    pub fn claim_waiting_for_stop(&self, run_id: &str, generation: i64, pid: u32) -> Result<bool> {
         self.write(|conn| {
             let changed = conn.execute(
-                "UPDATE runs SET status = ?2, pid = ?3 WHERE run_id = ?1 AND status = ?4",
-                (run_id, RUNNING, pid, WAITING),
+                "UPDATE runs SET status = ?2, pid = ?3
+                 WHERE run_id = ?1 AND status = ?4 AND generation = ?5",
+                (run_id, RUNNING, pid, WAITING, generation),
             )?;
             Ok(changed > 0)
         })
@@ -559,16 +787,40 @@ impl Db {
                     run.status
                 );
             }
-            if let Some(step) = from_step
-                && !WorkflowSpec::parse(&run.workflow_yaml)?.has_step(step)
-            {
-                bail!("run `{run_id}` has no step `{step}`");
-            }
+            let pending_steps = if let Some(target) = from_step {
+                let spec = WorkflowSpec::parse(&run.workflow_yaml)?;
+                if !spec.has_step(target) {
+                    bail!("run `{run_id}` has no step `{target}`");
+                }
+                let mut pending: Vec<String> = match run.pending_steps_json.as_deref() {
+                    Some(json) => serde_json::from_str(json)?,
+                    None => Vec::new(),
+                };
+                if let Some(top_level) = spec
+                    .steps
+                    .iter()
+                    .find(|s| {
+                        s.id == target
+                            || s.loop_spec
+                                .as_ref()
+                                .is_some_and(|l| l.steps.iter().any(|c| c.id == target))
+                    })
+                    .map(|s| s.id.as_str())
+                    && !pending.iter().any(|id| id == top_level)
+                {
+                    pending.push(top_level.to_string());
+                }
+                (!pending.is_empty())
+                    .then(|| serde_json::to_string(&pending))
+                    .transpose()?
+            } else {
+                run.pending_steps_json
+            };
             conn.execute(
                 "UPDATE runs SET status = ?2, pid = ?3, finished_at = NULL, error = NULL,
-                     exit_code = NULL
+                     exit_code = NULL, generation = generation + 1, pending_steps = ?4
                  WHERE run_id = ?1",
-                (run_id, RUNNING, pid),
+                (run_id, RUNNING, pid, pending_steps),
             )?;
             self.get_run(run_id)
         })
@@ -580,66 +832,22 @@ impl Db {
         &self,
         run_id: &str,
         step: Option<&str>,
+        wait_id: Option<i64>,
         outputs: &[(String, String)],
         pid: u32,
     ) -> Result<RunRecord> {
-        struct WaitingRow {
-            id: i64,
-            step_id: String,
-            loop_id: Option<String>,
-            iteration: u32,
-        }
+        let expected_id = match wait_id {
+            Some(id) => id,
+            None => {
+                let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+                let leaf = select_waiting_leaf(&tx, run_id, step, None)?;
+                tx.finish()?;
+                leaf.id
+            }
+        };
 
         self.write(|conn| {
-            let run = self.get_run(run_id)?;
-            if run.status != WAITING {
-                bail!(
-                    "cannot respond to run `{run_id}`: it is {}, not waiting",
-                    run.status
-                );
-            }
-
-            let waiting: Vec<WaitingRow> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id, step_id, loop_id, iteration FROM step_runs
-                     WHERE run_id = ?1 AND status = ?2 ORDER BY id",
-                )?;
-                let rows = stmt.query_map((run_id, WAITING), |row| {
-                    Ok(WaitingRow {
-                        id: row.get(0)?,
-                        step_id: row.get(1)?,
-                        loop_id: row.get(2)?,
-                        iteration: row.get(3)?,
-                    })
-                })?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-
-            let parent_loops: BTreeSet<&str> = waiting
-                .iter()
-                .filter_map(|r| r.loop_id.as_deref())
-                .collect();
-            let leaves: Vec<&WaitingRow> = waiting
-                .iter()
-                .filter(|r| !parent_loops.contains(r.step_id.as_str()))
-                .collect();
-
-            let leaf = match step {
-                Some(target) => match leaves.iter().find(|r| r.step_id == target) {
-                    Some(row) => *row,
-                    None => {
-                        if !WorkflowSpec::parse(&run.workflow_yaml)?.has_step(target) {
-                            bail!("run `{run_id}` has no step `{target}`");
-                        }
-                        bail!("step `{target}` is not waiting in run `{run_id}`");
-                    }
-                },
-                None => match leaves.as_slice() {
-                    [] => bail!("run `{run_id}` has no waiting step"),
-                    [only] => *only,
-                    _ => bail!("run `{run_id}` has multiple waiting steps; specify --step <id>"),
-                },
-            };
+            let leaf = select_waiting_leaf(conn, run_id, step, Some(expected_id))?;
 
             for (key, _) in outputs {
                 if !crate::expr::is_key(key) {
@@ -672,12 +880,12 @@ impl Db {
 
             conn.execute(
                 "UPDATE runs SET status = ?2, pid = ?3, finished_at = NULL, error = NULL,
-                     exit_code = NULL
+                     exit_code = NULL, generation = generation + 1
                  WHERE run_id = ?1",
                 (run_id, RUNNING, pid),
             )?;
 
-            self.get_run(run_id)
+            get_run_on_conn(conn, run_id)
         })
     }
 }
@@ -783,7 +991,7 @@ mod tests {
         let (_dir, db) = open();
         create(&db, "r").unwrap();
         create(&db, "s").unwrap();
-        db.update_run_pid("r", 42).unwrap();
+        assert!(db.claim_dead_run_for_stop("r", 1, None, 42).unwrap());
         db.finish_run("r", FAILED, Some(2), Some("boom")).unwrap();
         let run = db.get_run("r").unwrap();
         assert_eq!((run.pid, run.exit_code), (Some(42), Some(2)));
@@ -911,13 +1119,13 @@ mod tests {
     fn pause_run_and_waiting_step_preserve_prompt() {
         let (_dir, db) = open();
         create(&db, "r").unwrap();
-        db.update_run_pid("r", 1234).unwrap();
-        db.pause_run("r").unwrap();
-        let run = db.get_run("r").unwrap();
+        assert!(db.claim_dead_run_for_stop("r", 1, None, 1234).unwrap());
+        let run = db.pause_run("r", &[]).unwrap();
         assert_eq!(run.status, WAITING);
         assert_eq!(run.pid, None);
         assert_eq!(run.finished_at, None);
-        assert!(db.pause_run("missing").is_err());
+        assert_eq!(run.pending_steps_json, None);
+        assert!(db.pause_run("missing", &[]).is_err());
 
         db.insert_waiting_step_run(
             &NewStepRun {
@@ -977,15 +1185,15 @@ mod tests {
         // Non-waiting run is rejected.
         create_multi("r1");
         let err = db
-            .prepare_respond("r1", None, &[], 100)
+            .prepare_respond("r1", None, None, &[], 100)
             .unwrap_err()
             .to_string();
         assert!(err.contains("it is running, not waiting"), "{err}");
 
         // Waiting run with no waiting step.
-        db.pause_run("r1").unwrap();
+        db.pause_run("r1", &[]).unwrap();
         let err = db
-            .prepare_respond("r1", None, &[], 100)
+            .prepare_respond("r1", None, None, &[], 100)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no waiting step"), "{err}");
@@ -1005,17 +1213,17 @@ mod tests {
         )
         .unwrap();
         let err = db
-            .prepare_respond("r1", Some("nope"), &[], 100)
+            .prepare_respond("r1", Some("nope"), None, &[], 100)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no step `nope`"), "{err}");
         let err = db
-            .prepare_respond("r1", Some("b"), &[], 100)
+            .prepare_respond("r1", Some("b"), None, &[], 100)
             .unwrap_err()
             .to_string();
         assert!(err.contains("step `b` is not waiting"), "{err}");
         let err = db
-            .prepare_respond("r1", None, &[("bad-key!".into(), "v".into())], 100)
+            .prepare_respond("r1", None, None, &[("bad-key!".into(), "v".into())], 100)
             .unwrap_err()
             .to_string();
         assert!(err.contains("invalid output key"), "{err}");
@@ -1024,7 +1232,7 @@ mod tests {
 
         // Respond without --step succeeds when there is a single waiting step.
         let run = db
-            .prepare_respond("r1", None, &[("ok".into(), "yes".into())], 101)
+            .prepare_respond("r1", None, None, &[("ok".into(), "yes".into())], 101)
             .unwrap();
         assert_eq!(run.status, RUNNING);
         assert_eq!(run.pid, Some(101));
@@ -1036,7 +1244,7 @@ mod tests {
 
         // Multiple waiting steps require --step.
         create_multi("r2");
-        db.pause_run("r2").unwrap();
+        db.pause_run("r2", &[]).unwrap();
         for sid in ["a", "b"] {
             db.insert_waiting_step_run(
                 &NewStepRun {
@@ -1053,12 +1261,12 @@ mod tests {
             .unwrap();
         }
         let err = db
-            .prepare_respond("r2", None, &[], 102)
+            .prepare_respond("r2", None, None, &[], 102)
             .unwrap_err()
             .to_string();
         assert!(err.contains("multiple waiting steps"), "{err}");
         let run = db
-            .prepare_respond("r2", Some("b"), &[("k".into(), "val".into())], 102)
+            .prepare_respond("r2", Some("b"), None, &[("k".into(), "val".into())], 102)
             .unwrap();
         assert_eq!(run.status, RUNNING);
         assert_eq!(run.pid, Some(102));
@@ -1099,11 +1307,11 @@ mod tests {
             Some("continue?"),
         )
         .unwrap();
-        db.pause_run("r3").unwrap();
+        db.pause_run("r3", &[]).unwrap();
 
         // Parent loop `l` is not a leaf, so omitting --step selects `inner`.
         let run = db
-            .prepare_respond("r3", None, &[("ans".into(), "go".into())], 103)
+            .prepare_respond("r3", None, None, &[("ans".into(), "go".into())], 103)
             .unwrap();
         assert_eq!(run.status, RUNNING);
         assert_eq!(
@@ -1137,7 +1345,7 @@ mod tests {
             None,
         )
         .unwrap();
-        db.pause_run("r").unwrap();
+        db.pause_run("r", &[]).unwrap();
 
         let won = std::thread::scope(|scope| {
             let path = &path;
@@ -1146,6 +1354,7 @@ mod tests {
                     scope.spawn(move || {
                         Db::open(path).unwrap().prepare_respond(
                             "r",
+                            None,
                             None,
                             &[("k".into(), i.to_string())],
                             1000 + i,
@@ -1166,7 +1375,7 @@ mod tests {
     fn claim_waiting_for_stop_and_abort_waiting_steps() {
         let (_dir, db) = open();
         create(&db, "r").unwrap();
-        assert!(!db.claim_waiting_for_stop("r", 99).unwrap());
+        assert!(!db.claim_waiting_for_stop("r", 1, 99).unwrap());
 
         db.insert_step_run(&NewStepRun {
             run_id: "r",
@@ -1191,14 +1400,14 @@ mod tests {
             Some("hold"),
         )
         .unwrap();
-        db.pause_run("r").unwrap();
+        db.pause_run("r", &[]).unwrap();
 
-        assert!(db.claim_waiting_for_stop("r", 777).unwrap());
+        assert!(db.claim_waiting_for_stop("r", 1, 777).unwrap());
         let run = db.get_run("r").unwrap();
         assert_eq!(run.status, RUNNING);
         assert_eq!(run.pid, Some(777));
         // Second claim fails because it's already running.
-        assert!(!db.claim_waiting_for_stop("r", 888).unwrap());
+        assert!(!db.claim_waiting_for_stop("r", 1, 888).unwrap());
 
         db.abort_running_steps("r").unwrap();
         let steps = db.list_step_runs("r").unwrap();
@@ -1227,24 +1436,723 @@ mod tests {
             None,
         )
         .unwrap();
-        db.pause_run("r").unwrap();
+        db.pause_run("r", &[]).unwrap();
         assert_eq!(db.get_run("r").unwrap().pid, None);
 
-        let run = db.prepare_respond("r", None, &[], 500).unwrap();
+        let run = db.prepare_respond("r", None, None, &[], 500).unwrap();
         assert_eq!(run.status, RUNNING);
         assert_eq!(run.pid, Some(500));
+        assert_eq!(run.generation, 2);
 
-        // Wrong expected_pid does not transfer ownership.
-        assert!(!db.transfer_run_pid("r", 999, 600).unwrap());
+        // Wrong expected_pid or wrong generation does not transfer ownership.
+        assert!(!db.transfer_run_pid("r", 2, 999, 600).unwrap());
+        assert!(!db.transfer_run_pid("r", 1, 500, 600).unwrap());
         assert_eq!(db.get_run("r").unwrap().pid, Some(500));
 
-        // Matching expected_pid transfers ownership.
-        assert!(db.transfer_run_pid("r", 500, 600).unwrap());
+        // Matching generation and expected_pid transfers ownership.
+        assert!(db.transfer_run_pid("r", 2, 500, 600).unwrap());
         assert_eq!(db.get_run("r").unwrap().pid, Some(600));
 
-        // Non-running run does not transfer ownership even with matching pid.
+        // Non-running run does not transfer ownership even with matching pid and generation.
         db.finish_run("r", SUCCEEDED, Some(0), None).unwrap();
-        assert!(!db.transfer_run_pid("r", 600, 700).unwrap());
+        assert!(!db.transfer_run_pid("r", 2, 600, 700).unwrap());
         assert_eq!(db.get_run("r").unwrap().pid, Some(600));
+    }
+
+    #[test]
+    fn migrates_preexisting_db_without_pending_steps_or_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-pending.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE runs(
+                    run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
+                    params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
+                    started_at TEXT, finished_at TEXT);
+                 CREATE TABLE step_runs(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
+                    iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
+                    stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT);
+                 CREATE TABLE outputs(
+                    run_id TEXT, step_id TEXT, iteration INTEGER, key TEXT, value TEXT,
+                    PRIMARY KEY(run_id, step_id, iteration, key));",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        create(&db, "r").unwrap();
+        let paused = db
+            .pause_run("r", &["expensive".to_string(), "tail".to_string()])
+            .unwrap();
+        assert_eq!(paused.status, WAITING);
+        assert_eq!(
+            paused.pending_steps_json.as_deref(),
+            Some(r#"["expensive","tail"]"#)
+        );
+        // Re-opening is idempotent and preserves pending_steps.
+        let db2 = Db::open(&path).unwrap();
+        assert_eq!(
+            db2.get_run("r").unwrap().pending_steps_json.as_deref(),
+            Some(r#"["expensive","tail"]"#)
+        );
+        // finish_run preserves pending_steps on FAILED/ABORTED and clears it on SUCCEEDED.
+        let failed = db2.finish_run("r", FAILED, Some(1), Some("err")).unwrap();
+        assert_eq!(failed.status, FAILED);
+        assert_eq!(
+            failed.pending_steps_json.as_deref(),
+            Some(r#"["expensive","tail"]"#)
+        );
+        let succeeded = db2.finish_run("r", SUCCEEDED, Some(0), None).unwrap();
+        assert_eq!(succeeded.status, SUCCEEDED);
+        assert_eq!(succeeded.pending_steps_json, None);
+    }
+
+    #[test]
+    fn claim_dead_run_for_stop_and_claim_exec_pid_enforce_ownership() {
+        let (_dir, db) = open();
+        create(&db, "r").unwrap();
+
+        // Initially pid is NULL: claim_dead_run_for_stop with None succeeds, Some fails.
+        assert!(!db.claim_dead_run_for_stop("r", 1, Some(10), 20).unwrap());
+        assert!(db.claim_dead_run_for_stop("r", 1, None, 20).unwrap());
+        assert_eq!(db.get_run("r").unwrap().pid, Some(20));
+
+        // Wrong expected pid or wrong generation fails, matching succeeds.
+        assert!(!db.claim_dead_run_for_stop("r", 1, None, 30).unwrap());
+        assert!(!db.claim_dead_run_for_stop("r", 1, Some(99), 30).unwrap());
+        assert!(!db.claim_dead_run_for_stop("r", 2, Some(20), 30).unwrap());
+        assert!(db.claim_dead_run_for_stop("r", 1, Some(20), 30).unwrap());
+        assert_eq!(db.get_run("r").unwrap().pid, Some(30));
+
+        // claim_exec_pid with owner_pid = None requires exact match on my_pid and generation.
+        assert!(!db.claim_exec_pid("r", 1, None, 40).unwrap());
+        assert!(!db.claim_exec_pid("r", 2, None, 30).unwrap());
+        assert!(db.claim_exec_pid("r", 1, None, 30).unwrap());
+
+        // claim_exec_pid with owner_pid = Some(parent) accepts parent or self and updates pid.
+        assert!(!db.claim_exec_pid("r", 1, Some(999), 40).unwrap());
+        assert!(!db.claim_exec_pid("r", 2, Some(30), 40).unwrap());
+        assert!(db.claim_exec_pid("r", 1, Some(30), 40).unwrap());
+        assert_eq!(db.get_run("r").unwrap().pid, Some(40));
+        // Already owned by self also succeeds.
+        assert!(db.claim_exec_pid("r", 1, Some(30), 40).unwrap());
+
+        // Non-running run cannot be claimed by either helper.
+        db.pause_run("r", &[]).unwrap();
+        assert!(!db.claim_dead_run_for_stop("r", 1, None, 50).unwrap());
+        assert!(!db.claim_exec_pid("r", 1, Some(40), 50).unwrap());
+        assert!(!db.claim_exec_pid("r", 1, None, 50).unwrap());
+    }
+
+    #[test]
+    fn generation_migration_increments_and_scopes_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-gen.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE runs(
+                    run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
+                    params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
+                    started_at TEXT, finished_at TEXT);
+                 CREATE TABLE step_runs(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
+                    iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
+                    stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT);
+                 CREATE TABLE outputs(
+                    run_id TEXT, step_id TEXT, iteration INTEGER, key TEXT, value TEXT,
+                    PRIMARY KEY(run_id, step_id, iteration, key));",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        create(&db, "r").unwrap();
+        assert_eq!(db.get_run("r").unwrap().generation, 1);
+
+        // prepare_retry increments generation.
+        db.finish_run("r", FAILED, Some(1), Some("boom")).unwrap();
+        let retried = db.prepare_retry("r", None, 100).unwrap();
+        assert_eq!(retried.generation, 2);
+
+        // Stale generation 1 cannot transfer or claim.
+        assert!(!db.transfer_run_pid("r", 1, 100, 101).unwrap());
+        assert!(!db.claim_exec_pid("r", 1, Some(100), 101).unwrap());
+        assert!(!db.claim_dead_run_for_stop("r", 1, Some(100), 102).unwrap());
+
+        // Matching generation 2 succeeds.
+        assert!(db.transfer_run_pid("r", 2, 100, 101).unwrap());
+        assert!(db.claim_exec_pid("r", 2, Some(100), 101).unwrap());
+
+        // Pause at gen 2; stale gen 1 cannot claim waiting for stop.
+        db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            None,
+        )
+        .unwrap();
+        db.pause_run("r", &[]).unwrap();
+        assert!(!db.claim_waiting_for_stop("r", 1, 200).unwrap());
+
+        // prepare_respond increments generation to 3.
+        let resumed = db.prepare_respond("r", None, None, &[], 300).unwrap();
+        assert_eq!(resumed.generation, 3);
+        assert!(!db.claim_dead_run_for_stop("r", 2, Some(300), 301).unwrap());
+        assert!(db.claim_dead_run_for_stop("r", 3, Some(300), 301).unwrap());
+    }
+
+    #[test]
+    fn prepare_respond_validates_explicit_wait_id() {
+        let (_dir, db) = open();
+        let multi_yaml = "steps:\n  - id: a\n    wait: true\n  - id: b\n    wait: true\n";
+        db.create_run(&NewRun {
+            run_id: "r",
+            workflow_name: Some("w"),
+            workflow_path: "/w.yaml",
+            workflow_yaml: multi_yaml,
+            params: &BTreeMap::new(),
+            pid: None,
+        })
+        .unwrap();
+        let id_a = db
+            .insert_waiting_step_run(
+                &NewStepRun {
+                    run_id: "r",
+                    step_id: "a",
+                    loop_id: None,
+                    iteration: 0,
+                    attempt: 1,
+                    stdout_path: None,
+                    stderr_path: None,
+                },
+                None,
+            )
+            .unwrap();
+        let id_b = db
+            .insert_waiting_step_run(
+                &NewStepRun {
+                    run_id: "r",
+                    step_id: "b",
+                    loop_id: None,
+                    iteration: 0,
+                    attempt: 1,
+                    stdout_path: None,
+                    stderr_path: None,
+                },
+                None,
+            )
+            .unwrap();
+        db.pause_run("r", &[]).unwrap();
+
+        // Unknown wait_id is rejected.
+        let err = db
+            .prepare_respond("r", None, Some(99999), &[], 100)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wait step id 99999 is not waiting"), "{err}");
+
+        // Mismatched step + wait_id is rejected.
+        let err = db
+            .prepare_respond("r", Some("a"), Some(id_b), &[], 100)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is for step `b`, not `a`"), "{err}");
+
+        // Explicit wait_id without --step disambiguates multiple waiting steps.
+        let run = db
+            .prepare_respond("r", None, Some(id_b), &[("k".into(), "v".into())], 100)
+            .unwrap();
+        assert_eq!(run.status, RUNNING);
+        let steps = db.list_step_runs("r").unwrap();
+        assert_eq!(steps[0].id, id_a);
+        assert_eq!(steps[0].status, WAITING);
+        assert_eq!(steps[1].id, id_b);
+        assert_eq!(steps[1].status, SUCCEEDED);
+
+        // Re-submitting already-completed wait_id fails once paused again.
+        db.pause_run("r", &[]).unwrap();
+        let err = db
+            .prepare_respond("r", None, Some(id_b), &[], 101)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("wait step id {id_b} is not waiting")),
+            "{err}"
+        );
+
+        // Matching step + wait_id succeeds.
+        db.prepare_respond("r", Some("a"), Some(id_a), &[], 102)
+            .unwrap();
+        assert_eq!(db.list_step_runs("r").unwrap()[0].status, SUCCEEDED);
+    }
+
+    #[test]
+    fn find_running_loop_step_run_checks_only_latest_attempt() {
+        let (_dir, db) = open();
+        create(&db, "r").unwrap();
+
+        // Older orphaned running row.
+        let _old_running = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "l",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        // Newer attempt finished cleanly.
+        let newer = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "l",
+                loop_id: None,
+                iteration: 0,
+                attempt: 2,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        db.finish_step_run(newer, SUCCEEDED, Some(0)).unwrap();
+
+        assert_eq!(db.find_running_loop_step_run("r", "l").unwrap(), None);
+    }
+
+    #[test]
+    fn prepare_respond_rejects_stale_wait_after_advancing_to_next_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rd.db");
+        let db = Db::open(&path).unwrap();
+        let two_waits_yaml =
+            "steps:\n  - id: w1\n    wait: true\n  - id: w2\n    depends: [w1]\n    wait: true\n";
+        db.create_run(&NewRun {
+            run_id: "r",
+            workflow_name: Some("w"),
+            workflow_path: "/w.yaml",
+            workflow_yaml: two_waits_yaml,
+            params: &BTreeMap::new(),
+            pid: None,
+        })
+        .unwrap();
+
+        let id_w1 = db
+            .insert_waiting_step_run(
+                &NewStepRun {
+                    run_id: "r",
+                    step_id: "w1",
+                    loop_id: None,
+                    iteration: 0,
+                    attempt: 1,
+                    stdout_path: None,
+                    stderr_path: None,
+                },
+                None,
+            )
+            .unwrap();
+        db.pause_run("r", &[]).unwrap();
+
+        // Open a second connection before acquiring the write lock so `Db::open` DDL does not block.
+        let racer_db = Db::open(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+
+        // Hold an IMMEDIATE write transaction while the racing responder reads its DEFERRED
+        // snapshot (which sees `w1`) and then blocks waiting for the write lock.
+        let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate).unwrap();
+        let id_w2 = std::thread::scope(|scope| {
+            let barrier_ref = &barrier;
+            let handle = scope.spawn(move || {
+                barrier_ref.wait();
+                racer_db.prepare_respond("r", None, None, &[("from".into(), "racer".into())], 200)
+            });
+
+            barrier.wait();
+            std::thread::sleep(Duration::from_millis(50));
+
+            // Advance the run from wait 1 to wait 2 inside the write transaction.
+            tx.execute(
+                "UPDATE step_runs SET status = ?2, exit_code = 0, finished_at = ?3 WHERE id = ?1",
+                (id_w1, SUCCEEDED, now()),
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO step_runs(run_id, step_id, loop_id, iteration, attempt, status, started_at)
+                 VALUES (?1, ?2, NULL, 0, 1, ?3, ?4)",
+                ("r", "w2", WAITING, now()),
+            )
+            .unwrap();
+            let id_w2 = tx.last_insert_rowid();
+            tx.commit().unwrap();
+
+            let err = handle.join().unwrap().unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("wait step id {id_w1} is not waiting")),
+                "{err}"
+            );
+            id_w2
+        });
+
+        // Wait 2 must still be waiting and untouched by the racing responder.
+        assert_eq!(db.get_run("r").unwrap().status, WAITING);
+        let steps = db.list_step_runs("r").unwrap();
+        assert_eq!(steps[0].id, id_w1);
+        assert_eq!(steps[0].status, SUCCEEDED);
+        assert_eq!(steps[1].id, id_w2);
+        assert_eq!(steps[1].status, WAITING);
+        assert!(db.get_latest_outputs("r").unwrap().is_empty());
+
+        // An explicit response bound to wait 1 is also rejected instead of approving wait 2.
+        let err = db
+            .prepare_respond(
+                "r",
+                None,
+                Some(id_w1),
+                &[("from".into(), "stale".into())],
+                201,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("wait step id {id_w1} is not waiting")),
+            "{err}"
+        );
+        assert_eq!(db.get_run("r").unwrap().status, WAITING);
+        assert_eq!(db.list_step_runs("r").unwrap()[1].status, WAITING);
+        assert!(db.get_latest_outputs("r").unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_schema_current_db_does_not_block_on_active_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rd.db");
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let two_waits_yaml =
+            "steps:\n  - id: w1\n    wait: true\n  - id: w2\n    depends: [w1]\n    wait: true\n";
+        db.create_run(&NewRun {
+            run_id: "r",
+            workflow_name: Some("w"),
+            workflow_path: "/w.yaml",
+            workflow_yaml: two_waits_yaml,
+            params: &BTreeMap::new(),
+            pid: None,
+        })
+        .unwrap();
+        let id_w1 = db
+            .insert_waiting_step_run(
+                &NewStepRun {
+                    run_id: "r",
+                    step_id: "w1",
+                    loop_id: None,
+                    iteration: 0,
+                    attempt: 1,
+                    stdout_path: None,
+                    stderr_path: None,
+                },
+                None,
+            )
+            .unwrap();
+        db.pause_run("r", &[]).unwrap();
+
+        // Hold an active write lock while a second thread opens the DB fresh and
+        // immediately races `prepare_respond` against the writer.
+        let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate).unwrap();
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let path_ref = &path;
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                let fresh = Db::open(path_ref).unwrap();
+                // Signal that `Db::open` completed while the write lock is still held.
+                opened_tx.send(()).unwrap();
+                fresh.prepare_respond("r", None, None, &[("from".into(), "racer".into())], 200)
+            });
+
+            // `Db::open` must complete before `tx` is committed.
+            opened_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Db::open blocked on active write transaction");
+
+            // Give the spawned thread a moment to read its snapshot and block on the write lock.
+            std::thread::sleep(Duration::from_millis(50));
+
+            tx.execute(
+                "UPDATE step_runs SET status = ?2, exit_code = 0, finished_at = ?3 WHERE id = ?1",
+                (id_w1, SUCCEEDED, now()),
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO step_runs(run_id, step_id, loop_id, iteration, attempt, status, started_at)
+                 VALUES (?1, ?2, NULL, 0, 1, ?3, ?4)",
+                ("r", "w2", WAITING, now()),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+
+            let err = handle.join().unwrap().unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("wait step id {id_w1} is not waiting")),
+                "{err}"
+            );
+        });
+
+        assert_eq!(db.get_run("r").unwrap().status, WAITING);
+        assert!(db.get_latest_outputs("r").unwrap().is_empty());
+    }
+
+    #[test]
+    fn finish_step_run_atomically_removes_completed_step_from_pending_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("rd.db")).unwrap();
+        let yaml = "steps:\n  - id: a\n    run: true\n  - id: b\n    depends: [a]\n    run: true\n  - id: c\n    depends: [b]\n    run: true\n";
+        db.create_run(&NewRun {
+            run_id: "r",
+            workflow_name: Some("w"),
+            workflow_path: "/w.yaml",
+            workflow_yaml: yaml,
+            params: &BTreeMap::new(),
+            pid: Some(10),
+        })
+        .unwrap();
+        db.set_pending_steps("r", &["a".into(), "b".into(), "c".into()])
+            .unwrap();
+
+        // FAILED and ABORTED leave `pending_steps` intact.
+        let failed_id = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        db.finish_step_run(failed_id, FAILED, Some(1)).unwrap();
+        assert_eq!(
+            db.get_run("r").unwrap().pending_steps_json.as_deref(),
+            Some(r#"["a","b","c"]"#)
+        );
+
+        let aborted_id = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 2,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        db.finish_step_run(aborted_id, ABORTED, None).unwrap();
+        assert_eq!(
+            db.get_run("r").unwrap().pending_steps_json.as_deref(),
+            Some(r#"["a","b","c"]"#)
+        );
+
+        // Loop child steps leave `pending_steps` intact even when SUCCEEDED.
+        let child_id = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: Some("some_loop"),
+                iteration: 1,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        db.finish_step_run(child_id, SUCCEEDED, Some(0)).unwrap();
+        assert_eq!(
+            db.get_run("r").unwrap().pending_steps_json.as_deref(),
+            Some(r#"["a","b","c"]"#)
+        );
+
+        // Top-level SUCCEEDED atomically removes `a` from `pending_steps`.
+        let ok_a = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 3,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        db.finish_step_run(ok_a, SUCCEEDED, Some(0)).unwrap();
+        assert_eq!(
+            db.get_run("r").unwrap().pending_steps_json.as_deref(),
+            Some(r#"["b","c"]"#)
+        );
+
+        // If the run fails and is retried now, `a` is no longer in `pending_steps`.
+        db.finish_run("r", FAILED, Some(1), Some("b failed"))
+            .unwrap();
+        let retried = db.prepare_retry("r", None, 20).unwrap();
+        assert_eq!(retried.pending_steps_json.as_deref(), Some(r#"["b","c"]"#));
+
+        // Top-level SKIPPED atomically removes `b` from `pending_steps`.
+        let skip_b = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "b",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        db.finish_step_run(skip_b, SKIPPED, None).unwrap();
+        assert_eq!(
+            db.get_run("r").unwrap().pending_steps_json.as_deref(),
+            Some(r#"["c"]"#)
+        );
+
+        // Finishing the last pending step clears `pending_steps` to NULL.
+        let ok_c = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "c",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        db.finish_step_run(ok_c, SUCCEEDED, Some(0)).unwrap();
+        assert_eq!(db.get_run("r").unwrap().pending_steps_json, None);
+    }
+
+    #[test]
+    fn prepare_retry_merges_from_step_into_pending_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("rd.db")).unwrap();
+        let yaml = "\
+steps:
+  - id: a
+    run: true
+  - id: b
+    depends: [a]
+    run: true
+  - id: outer_loop
+    depends: [b]
+    loop:
+      max: 2
+      steps:
+        - id: inner
+          run: true
+";
+        db.create_run(&NewRun {
+            run_id: "r",
+            workflow_name: Some("w"),
+            workflow_path: "/w.yaml",
+            workflow_yaml: yaml,
+            params: &BTreeMap::new(),
+            pid: Some(10),
+        })
+        .unwrap();
+        db.set_pending_steps("r", &["b".into()]).unwrap();
+        db.finish_run("r", FAILED, Some(1), Some("boom")).unwrap();
+
+        // Retrying with `from_step = None` preserves existing `pending_steps`.
+        let retried = db.prepare_retry("r", None, 20).unwrap();
+        assert_eq!(retried.pending_steps_json.as_deref(), Some(r#"["b"]"#));
+
+        // Retrying a top-level step merges it into `pending_steps` without duplicates.
+        db.finish_run("r", FAILED, Some(1), Some("boom")).unwrap();
+        let retried = db.prepare_retry("r", Some("a"), 21).unwrap();
+        assert_eq!(retried.pending_steps_json.as_deref(), Some(r#"["b","a"]"#));
+
+        db.finish_run("r", FAILED, Some(1), Some("boom")).unwrap();
+        let retried = db.prepare_retry("r", Some("a"), 22).unwrap();
+        assert_eq!(retried.pending_steps_json.as_deref(), Some(r#"["b","a"]"#));
+
+        // Retrying a loop child step merges the owning top-level loop step ID.
+        db.finish_run("r", ABORTED, None, Some("stopped")).unwrap();
+        let retried = db.prepare_retry("r", Some("inner"), 23).unwrap();
+        assert_eq!(
+            retried.pending_steps_json.as_deref(),
+            Some(r#"["b","a","outer_loop"]"#)
+        );
+    }
+
+    #[test]
+    fn finish_run_aborts_lingering_running_and_waiting_steps() {
+        let (_dir, db) = open();
+        create(&db, "r").unwrap();
+
+        let ok_id = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "done",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        db.finish_step_run(ok_id, SUCCEEDED, Some(0)).unwrap();
+
+        let running_id = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "in_flight",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        let waiting_id = db
+            .insert_waiting_step_run(
+                &NewStepRun {
+                    run_id: "r",
+                    step_id: "paused",
+                    loop_id: None,
+                    iteration: 0,
+                    attempt: 1,
+                    stdout_path: None,
+                    stderr_path: None,
+                },
+                Some("approve?"),
+            )
+            .unwrap();
+
+        let failed = db.finish_run("r", FAILED, Some(1), Some("boom")).unwrap();
+        assert_eq!(failed.status, FAILED);
+        assert!(failed.finished_at.is_some());
+
+        let steps: BTreeMap<i64, StepRun> = db
+            .list_step_runs("r")
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s))
+            .collect();
+        assert_eq!(steps[&ok_id].status, SUCCEEDED);
+        assert_eq!(steps[&running_id].status, ABORTED);
+        assert_eq!(steps[&running_id].finished_at, failed.finished_at);
+        assert_eq!(steps[&waiting_id].status, ABORTED);
+        assert_eq!(steps[&waiting_id].finished_at, failed.finished_at);
     }
 }

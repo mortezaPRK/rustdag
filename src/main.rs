@@ -77,6 +77,9 @@ enum Command {
         /// Waiting step ID [default: the single waiting step]
         #[arg(long, value_name = "ID")]
         step: Option<String>,
+        /// Specific waiting step run ID (from `rd status --json`)
+        #[arg(long, value_name = "ID")]
+        wait_id: Option<i64>,
         /// Set a step output
         #[arg(long = "output", value_name = "K=V")]
         outputs: Vec<String>,
@@ -94,6 +97,10 @@ enum Command {
         from_step: Option<String>,
         #[arg(long, conflicts_with = "retry")]
         resume: bool,
+        #[arg(long, value_name = "PID")]
+        owner_pid: Option<u32>,
+        #[arg(long, value_name = "GEN")]
+        generation: Option<i64>,
     },
 }
 
@@ -156,12 +163,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Respond {
             run_id,
             step,
+            wait_id,
             outputs,
             detach,
         } => respond(
             &db_file()?,
             &run_id,
             step.as_deref(),
+            wait_id,
             &outputs,
             detach,
             json,
@@ -171,6 +180,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             retry,
             from_step,
             resume,
+            owner_pid,
+            generation,
         } => {
             let mode = if resume {
                 ExecMode::Resume
@@ -181,7 +192,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 ExecMode::Start
             };
-            runner::execute(&open()?, &run_id, mode)
+            let db = open()?;
+            let generation = match generation {
+                Some(g) => g,
+                None => db.get_run(&run_id)?.generation,
+            };
+            runner::execute(&db, &run_id, mode, owner_pid, generation)?;
+            Ok(())
         }
     }
 }
@@ -217,13 +234,14 @@ fn start(
         params: &params,
         pid: Some(std::process::id()),
     })?;
+    let generation = 1;
     if detach {
-        let pid = runner::detach(&db, db_file, &run_id, ExecMode::Start)?;
+        let pid = runner::detach(&db, db_file, &run_id, ExecMode::Start, generation)?;
         print_detached(&run_id, pid, json);
         return Ok(());
     }
-    runner::execute(&db, &run_id, ExecMode::Start)?;
-    finish_foreground(&db, &run_id, json)
+    let run = runner::execute(&db, &run_id, ExecMode::Start, None, generation)?;
+    finish_foreground(&run, json)
 }
 
 fn retry(
@@ -237,21 +255,22 @@ fn retry(
     if !detach {
         runner::install_signal_handlers()?;
     }
-    runner::prepare_retry(&db, run_id, step, std::process::id())?;
+    let prepared = runner::prepare_retry(&db, run_id, step, std::process::id())?;
     let mode = ExecMode::Retry { from_step: step };
     if detach {
-        let pid = runner::detach(&db, db_file, run_id, mode)?;
+        let pid = runner::detach(&db, db_file, run_id, mode, prepared.generation)?;
         print_detached(run_id, pid, json);
         return Ok(());
     }
-    runner::execute(&db, run_id, mode)?;
-    finish_foreground(&db, run_id, json)
+    let run = runner::execute(&db, run_id, mode, None, prepared.generation)?;
+    finish_foreground(&run, json)
 }
 
 fn respond(
     db_file: &Path,
     run_id: &str,
     step: Option<&str>,
+    wait_id: Option<i64>,
     outputs: &[String],
     detach: bool,
     json: bool,
@@ -267,14 +286,14 @@ fn respond(
     if !detach {
         runner::install_signal_handlers()?;
     }
-    db.prepare_respond(run_id, step, &outputs, std::process::id())?;
+    let prepared = db.prepare_respond(run_id, step, wait_id, &outputs, std::process::id())?;
     if detach {
-        let pid = runner::detach(&db, db_file, run_id, ExecMode::Resume)?;
+        let pid = runner::detach(&db, db_file, run_id, ExecMode::Resume, prepared.generation)?;
         print_detached(run_id, pid, json);
         return Ok(());
     }
-    runner::execute(&db, run_id, ExecMode::Resume)?;
-    finish_foreground(&db, run_id, json)
+    let run = runner::execute(&db, run_id, ExecMode::Resume, None, prepared.generation)?;
+    finish_foreground(&run, json)
 }
 
 fn print_detached(run_id: &str, pid: u32, json: bool) {
@@ -289,12 +308,11 @@ fn print_detached(run_id: &str, pid: u32, json: bool) {
 }
 
 /// Prints the summary of a run and exits non-zero unless it succeeded or is waiting.
-fn finish_foreground(db: &Db, run_id: &str, json: bool) -> anyhow::Result<()> {
-    let run = db.get_run(run_id)?;
+fn finish_foreground(run: &RunRecord, json: bool) -> anyhow::Result<()> {
     if json {
-        println!("{}", serde_json::to_string(&run)?);
+        println!("{}", serde_json::to_string(run)?);
     } else {
-        print_run(&run);
+        print_run(run);
     }
     if run.status != db::SUCCEEDED && run.status != db::WAITING {
         std::process::exit(1);
