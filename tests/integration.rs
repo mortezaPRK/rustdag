@@ -597,3 +597,132 @@ on_exit:
     assert_eq!(step_status(&st_retried, "gate"), "waiting");
     assert_eq!(sandbox.read("prep.txt"), "ran\n");
 }
+
+#[test]
+fn retry_from_wait_step_invalidates_transitive_descendants_on_respond() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "chain.yaml",
+        r#"
+steps:
+  - id: gate
+    wait: true
+  - id: mid
+    depends: [gate]
+    run: |
+      echo "mid-${gate.output.v}" >> trace.txt
+      echo "m=mid-${gate.output.v}" >> "$RD_OUTPUT_FILE"
+  - id: leaf
+    depends: [mid]
+    run: echo "leaf-${mid.output.m}" >> trace.txt
+  - id: end
+    depends: [leaf]
+    run: |
+      if [ ! -f allow-end ]; then
+        touch allow-end
+        exit 1
+      fi
+"#,
+    );
+
+    let s1 = sandbox.json(&["start", "chain.yaml", "--run-id", "chain"]);
+    assert_eq!(s1["status"], "waiting");
+
+    let r1 = sandbox.rd(&["respond", "chain", "--output", "v=1"]);
+    assert!(!r1.status.success(), "{}", describe(&r1));
+    assert_eq!(sandbox.status("chain")["status"], "failed");
+    assert_eq!(sandbox.read("trace.txt"), "mid-1\nleaf-mid-1\n");
+
+    let retried = sandbox.json(&["retry", "chain", "--step", "gate"]);
+    assert_eq!(retried["status"], "waiting");
+
+    let r2 = sandbox.json(&["respond", "chain", "--output", "v=2"]);
+    assert_eq!(r2["status"], "succeeded");
+    assert_eq!(
+        sandbox.read("trace.txt"),
+        "mid-1\nleaf-mid-1\nmid-2\nleaf-mid-2\n"
+    );
+    let st = sandbox.status("chain");
+    assert_eq!(step_rows(&st, "mid").len(), 2);
+    assert_eq!(step_rows(&st, "leaf").len(), 2);
+}
+
+#[test]
+fn respond_keeps_workflow_dir_after_yaml_deleted_while_waiting() {
+    let sandbox = Sandbox::new();
+    let sub = sandbox.file("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let yaml_path = sandbox.write(
+        "sub/flow.yaml",
+        r#"
+steps:
+  - id: gate
+    wait: true
+  - id: after
+    depends: [gate]
+    run: pwd > where.txt
+"#,
+    );
+
+    let started = sandbox.json(&["start", "sub/flow.yaml", "--run-id", "del-yaml"]);
+    assert_eq!(started["status"], "waiting");
+
+    std::fs::remove_file(&yaml_path).unwrap();
+
+    let resumed = sandbox.json(&["respond", "del-yaml"]);
+    assert_eq!(resumed["status"], "succeeded");
+    let recorded = std::fs::canonicalize(sandbox.read("sub/where.txt").trim()).unwrap();
+    let expected = std::fs::canonicalize(&sub).unwrap();
+    assert_eq!(recorded, expected);
+}
+
+#[test]
+fn consecutive_skipped_rows_before_wait_do_not_rerun_succeeded_dependents() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "skip-wait.yaml",
+        r#"
+params:
+  run_opt:
+    default: "no"
+steps:
+  - id: opt
+    when: ${params.run_opt} == 'yes'
+    run: echo opt >> opt.txt
+  - id: gate
+    depends: [opt]
+    wait: true
+  - id: expensive
+    depends: [opt]
+    run: echo ran >> expensive.txt
+  - id: end
+    depends: [expensive]
+    run: |
+      if [ ! -f allow-end ]; then
+        touch allow-end
+        exit 1
+      fi
+"#,
+    );
+
+    let s1 = sandbox.json(&["start", "skip-wait.yaml", "--run-id", "skip-w"]);
+    assert_eq!(s1["status"], "waiting");
+
+    let r1 = sandbox.rd(&["respond", "skip-w"]);
+    assert!(!r1.status.success(), "{}", describe(&r1));
+    assert_eq!(sandbox.status("skip-w")["status"], "failed");
+    assert_eq!(sandbox.read("expensive.txt"), "ran\n");
+
+    // Retry re-evaluates `opt` (recording a second consecutive `skipped` row)
+    // and pauses at `gate` before reaching `expensive`.
+    let retried = sandbox.json(&["retry", "skip-w"]);
+    assert_eq!(retried["status"], "waiting");
+
+    // Resuming must not treat `expensive` as stale due to the second `skipped` row.
+    let r2 = sandbox.json(&["respond", "skip-w"]);
+    assert_eq!(r2["status"], "succeeded");
+    assert_eq!(sandbox.read("expensive.txt"), "ran\n");
+    let st = sandbox.status("skip-w");
+    assert_eq!(step_rows(&st, "opt").len(), 2);
+    assert_eq!(step_rows(&st, "expensive").len(), 1);
+}

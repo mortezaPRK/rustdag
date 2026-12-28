@@ -107,7 +107,9 @@ process and without running `on_exit`. `${...}` expressions in `prompt` are inte
 step is reached.
 - `rd respond <run-id> [--step <id>] [--output k=v]... [--detach]` records any `--output` values on
   the waiting step, marks it `succeeded`, and resumes downstream steps (which read
-  `${<step_id>.output.<key>}` normally).
+  `${<step_id>.output.<key>}` normally). When passing untrusted response values to shell commands,
+  bind them via step `env:` (e.g. `CHOICE: ${decide.output.choice}`) and reference `"$CHOICE"` in
+  `run:` rather than interpolating directly into shell source.
 
 ### `on_exit`
 A list of cleanup steps, guaranteed to run on success, failure or `rd stop`.

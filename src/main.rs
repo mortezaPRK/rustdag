@@ -215,7 +215,7 @@ fn start(
         workflow_path: &workflow_path.to_string_lossy(),
         workflow_yaml: &yaml,
         params: &params,
-        pid: (!detach).then(std::process::id),
+        pid: Some(std::process::id()),
     })?;
     if detach {
         let pid = runner::detach(&db, db_file, &run_id, ExecMode::Start)?;
@@ -237,7 +237,7 @@ fn retry(
     if !detach {
         runner::install_signal_handlers()?;
     }
-    runner::prepare_retry(&db, run_id, step)?;
+    runner::prepare_retry(&db, run_id, step, std::process::id())?;
     let mode = ExecMode::Retry { from_step: step };
     if detach {
         let pid = runner::detach(&db, db_file, run_id, mode)?;
@@ -267,7 +267,7 @@ fn respond(
     if !detach {
         runner::install_signal_handlers()?;
     }
-    db.prepare_respond(run_id, step, &outputs)?;
+    db.prepare_respond(run_id, step, &outputs, std::process::id())?;
     if detach {
         let pid = runner::detach(&db, db_file, run_id, ExecMode::Resume)?;
         print_detached(run_id, pid, json);

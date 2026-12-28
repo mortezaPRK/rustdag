@@ -120,7 +120,7 @@ pub fn detach(db: &Db, db_file: &Path, run_id: &str, mode: ExecMode<'_>) -> Resu
     };
     match spawn() {
         Ok(child) => {
-            db.update_run_pid(run_id, child.id())?;
+            db.transfer_run_pid(run_id, std::process::id(), child.id())?;
             Ok(child.id())
         }
         Err(e) => {
@@ -132,8 +132,8 @@ pub fn detach(db: &Db, db_file: &Path, run_id: &str, mode: ExecMode<'_>) -> Resu
 }
 
 /// Moves a run back to `running`, ready for `execute` in retry mode.
-pub fn prepare_retry(db: &Db, run_id: &str, from_step: Option<&str>) -> Result<()> {
-    db.prepare_retry(run_id, from_step)?;
+pub fn prepare_retry(db: &Db, run_id: &str, from_step: Option<&str>, pid: u32) -> Result<()> {
+    db.prepare_retry(run_id, from_step, pid)?;
     remove_if_present(&db.log_dir_for_run(run_id).join(ON_EXIT_MARKER))
 }
 
@@ -160,6 +160,9 @@ pub fn execute(db: &Db, run_id: &str, mode: ExecMode<'_>) -> Result<()> {
     if matches!(outcome, Outcome::Waiting) {
         return db.pause_run(run_id);
     }
+    if matches!(outcome, Outcome::Aborted) {
+        db.abort_running_steps(run_id)?;
+    }
     let cleanup = runner.run_on_exit();
     if matches!(outcome, Outcome::Succeeded) {
         outcome = cleanup;
@@ -180,58 +183,75 @@ pub fn execute(db: &Db, run_id: &str, mode: ExecMode<'_>) -> Result<()> {
 /// Stops a `running` or `waiting` run and returns its resulting status.
 pub fn stop(db: &Db, run_id: &str) -> Result<String> {
     let mut run = db.get_run(run_id)?;
-    if run.status == WAITING {
-        if db.claim_waiting_for_stop(run_id, std::process::id())? {
-            return finalize_dead_run(db, run_id);
-        }
-        run = db.get_run(run_id)?;
-        if run.status != RUNNING {
-            return Ok(run.status);
-        }
-    } else if run.status != RUNNING {
+    if run.status != RUNNING && run.status != WAITING {
         bail!(
             "cannot stop run `{run_id}`: it is {}, not running or waiting",
             run.status
         );
     }
-    let pid = run
-        .pid
-        .and_then(|p| libc::pid_t::try_from(p).ok())
-        .filter(|&p| p > 1 && alive(p));
-    if let Some(pid) = pid {
-        kill(pid, libc::SIGTERM);
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while Instant::now() < deadline {
-            // Checked before the status, so a runner that exits in between is
-            // not mistaken for one that died while running.
-            let gone = !alive(pid);
-            let status = db.get_run(run_id)?.status;
-            if status != RUNNING {
-                return Ok(status);
+    loop {
+        if run.status == WAITING {
+            if db.claim_waiting_for_stop(run_id, std::process::id())? {
+                return finalize_dead_run(db, run_id);
             }
-            if gone {
-                break;
+            run = db.get_run(run_id)?;
+            if run.status != RUNNING && run.status != WAITING {
+                return Ok(run.status);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            continue;
         }
-        if alive(pid) {
-            // SAFETY: `getpgid` has no memory effects.
-            if unsafe { libc::getpgid(pid) } == pid {
-                kill(-pid, libc::SIGKILL);
+        let pid = run
+            .pid
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+            .filter(|&p| p > 1 && alive(p));
+        if let Some(pid) = pid {
+            kill(pid, libc::SIGTERM);
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            let mut became_waiting = false;
+            while Instant::now() < deadline {
+                // Checked before the status, so a runner that exits in between is
+                // not mistaken for one that died while running.
+                let gone = !alive(pid);
+                run = db.get_run(run_id)?;
+                if run.status == WAITING {
+                    became_waiting = true;
+                    break;
+                }
+                if run.status != RUNNING {
+                    return Ok(run.status);
+                }
+                if gone {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            kill(pid, libc::SIGKILL);
+            if became_waiting {
+                continue;
+            }
+            if alive(pid) {
+                // SAFETY: `getpgid` has no memory effects.
+                if unsafe { libc::getpgid(pid) } == pid {
+                    kill(-pid, libc::SIGKILL);
+                }
+                kill(pid, libc::SIGKILL);
+            }
         }
+        return finalize_dead_run(db, run_id);
     }
-    finalize_dead_run(db, run_id)
 }
 
 /// Cleans up after a runner that can no longer do so itself.
 fn finalize_dead_run(db: &Db, run_id: &str) -> Result<String> {
     install_signal_handlers()?;
-    let run = db.get_run(run_id)?;
-    if run.status != RUNNING {
-        return Ok(run.status);
+    let mut run = db.get_run(run_id)?;
+    if run.status == WAITING && db.claim_waiting_for_stop(run_id, std::process::id())? {
+        run = db.get_run(run_id)?;
     }
+    if run.status != RUNNING {
+        return Ok(db.get_run(run_id)?.status);
+    }
+    // Enforce CLEANUP_BUDGET on `on_exit` steps when stopping a waiting or dead run.
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
     // Take ownership, so that another `rd stop` waits for this one.
     db.update_run_pid(run_id, std::process::id())?;
     let log_dir = db.log_dir_for_run(run_id);
@@ -470,7 +490,9 @@ impl<'a> Runner<'a> {
                 continue;
             }
             let entry = history.entry(row.step_id).or_default();
-            if is_done(&row.status) {
+            if row.status == SUCCEEDED
+                || (include_skipped && row.status == SKIPPED && entry.1 != SKIPPED)
+            {
                 entry.0 = Some(position);
             }
             entry.1 = row.status;
@@ -500,6 +522,8 @@ impl<'a> Runner<'a> {
                 .any(|d| completed_at(d) > completed_at(id));
             if done && !stale {
                 skip.insert(id);
+            } else {
+                forced.insert(id);
             }
         }
         Ok(skip)
@@ -762,7 +786,9 @@ impl<'a> Runner<'a> {
 
     fn working_dir(&self, step: Option<&str>, ctx: &EvalContext) -> Result<PathBuf> {
         let mut dir = match self.workflow_path.parent() {
-            Some(parent) if self.workflow_path.is_file() => parent.to_path_buf(),
+            Some(parent) if !parent.as_os_str().is_empty() && parent.is_dir() => {
+                parent.to_path_buf()
+            }
             _ => std::env::current_dir()?,
         };
         // A relative directory builds on the less specific one.

@@ -277,6 +277,16 @@ impl Db {
         })
     }
 
+    pub fn transfer_run_pid(&self, run_id: &str, expected_pid: u32, new_pid: u32) -> Result<bool> {
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE runs SET pid = ?3 WHERE run_id = ?1 AND status = ?2 AND pid = ?4",
+                (run_id, RUNNING, new_pid, expected_pid),
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn finish_run(
         &self,
         run_id: &str,
@@ -535,7 +545,12 @@ impl Db {
 
     /// Moves a failed or aborted run back to `running`. The check and the update
     /// are one transaction, so only one of two concurrent retries succeeds.
-    pub fn prepare_retry(&self, run_id: &str, from_step: Option<&str>) -> Result<RunRecord> {
+    pub fn prepare_retry(
+        &self,
+        run_id: &str,
+        from_step: Option<&str>,
+        pid: u32,
+    ) -> Result<RunRecord> {
         self.write(|conn| {
             let run = self.get_run(run_id)?;
             if run.status != FAILED && run.status != ABORTED {
@@ -550,10 +565,10 @@ impl Db {
                 bail!("run `{run_id}` has no step `{step}`");
             }
             conn.execute(
-                "UPDATE runs SET status = ?2, pid = NULL, finished_at = NULL, error = NULL,
+                "UPDATE runs SET status = ?2, pid = ?3, finished_at = NULL, error = NULL,
                      exit_code = NULL
                  WHERE run_id = ?1",
-                (run_id, RUNNING),
+                (run_id, RUNNING, pid),
             )?;
             self.get_run(run_id)
         })
@@ -566,6 +581,7 @@ impl Db {
         run_id: &str,
         step: Option<&str>,
         outputs: &[(String, String)],
+        pid: u32,
     ) -> Result<RunRecord> {
         struct WaitingRow {
             id: i64,
@@ -655,10 +671,10 @@ impl Db {
             }
 
             conn.execute(
-                "UPDATE runs SET status = ?2, pid = NULL, finished_at = NULL, error = NULL,
+                "UPDATE runs SET status = ?2, pid = ?3, finished_at = NULL, error = NULL,
                      exit_code = NULL
                  WHERE run_id = ?1",
-                (run_id, RUNNING),
+                (run_id, RUNNING, pid),
             )?;
 
             self.get_run(run_id)
@@ -823,7 +839,7 @@ mod tests {
     fn retries_only_failed_or_aborted_runs() {
         let (_dir, db) = open();
         create(&db, "r").unwrap();
-        let refused = |from| db.prepare_retry("r", from).unwrap_err().to_string();
+        let refused = |from| db.prepare_retry("r", from, 100).unwrap_err().to_string();
         assert!(refused(None).contains("it is running"));
         db.finish_run("r", SUCCEEDED, Some(0), None).unwrap();
         assert!(refused(None).contains("it is succeeded"));
@@ -832,8 +848,9 @@ mod tests {
             db.finish_run("r", status, Some(1), Some("boom")).unwrap();
             assert!(refused(Some("nope")).contains("no step `nope`"));
             assert_eq!(db.get_run("r").unwrap().status, status);
-            let run = db.prepare_retry("r", Some("a")).unwrap();
+            let run = db.prepare_retry("r", Some("a"), 200).unwrap();
             assert_eq!(run.status, RUNNING);
+            assert_eq!(run.pid, Some(200));
             assert_eq!(
                 (run.finished_at, run.error, run.exit_code),
                 (None, None, None)
@@ -959,12 +976,18 @@ mod tests {
 
         // Non-waiting run is rejected.
         create_multi("r1");
-        let err = db.prepare_respond("r1", None, &[]).unwrap_err().to_string();
+        let err = db
+            .prepare_respond("r1", None, &[], 100)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("it is running, not waiting"), "{err}");
 
         // Waiting run with no waiting step.
         db.pause_run("r1").unwrap();
-        let err = db.prepare_respond("r1", None, &[]).unwrap_err().to_string();
+        let err = db
+            .prepare_respond("r1", None, &[], 100)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no waiting step"), "{err}");
 
         // Add waiting step `a`; test unknown step, non-waiting step, invalid output key.
@@ -982,17 +1005,17 @@ mod tests {
         )
         .unwrap();
         let err = db
-            .prepare_respond("r1", Some("nope"), &[])
+            .prepare_respond("r1", Some("nope"), &[], 100)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no step `nope`"), "{err}");
         let err = db
-            .prepare_respond("r1", Some("b"), &[])
+            .prepare_respond("r1", Some("b"), &[], 100)
             .unwrap_err()
             .to_string();
         assert!(err.contains("step `b` is not waiting"), "{err}");
         let err = db
-            .prepare_respond("r1", None, &[("bad-key!".into(), "v".into())])
+            .prepare_respond("r1", None, &[("bad-key!".into(), "v".into())], 100)
             .unwrap_err()
             .to_string();
         assert!(err.contains("invalid output key"), "{err}");
@@ -1001,9 +1024,10 @@ mod tests {
 
         // Respond without --step succeeds when there is a single waiting step.
         let run = db
-            .prepare_respond("r1", None, &[("ok".into(), "yes".into())])
+            .prepare_respond("r1", None, &[("ok".into(), "yes".into())], 101)
             .unwrap();
         assert_eq!(run.status, RUNNING);
+        assert_eq!(run.pid, Some(101));
         let steps = db.list_step_runs("r1").unwrap();
         assert_eq!(steps[0].status, SUCCEEDED);
         assert_eq!(steps[0].exit_code, Some(0));
@@ -1028,12 +1052,16 @@ mod tests {
             )
             .unwrap();
         }
-        let err = db.prepare_respond("r2", None, &[]).unwrap_err().to_string();
+        let err = db
+            .prepare_respond("r2", None, &[], 102)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("multiple waiting steps"), "{err}");
         let run = db
-            .prepare_respond("r2", Some("b"), &[("k".into(), "val".into())])
+            .prepare_respond("r2", Some("b"), &[("k".into(), "val".into())], 102)
             .unwrap();
         assert_eq!(run.status, RUNNING);
+        assert_eq!(run.pid, Some(102));
         let steps = db.list_step_runs("r2").unwrap();
         assert_eq!(steps[0].status, WAITING);
         assert_eq!(steps[1].status, SUCCEEDED);
@@ -1075,7 +1103,7 @@ mod tests {
 
         // Parent loop `l` is not a leaf, so omitting --step selects `inner`.
         let run = db
-            .prepare_respond("r3", None, &[("ans".into(), "go".into())])
+            .prepare_respond("r3", None, &[("ans".into(), "go".into())], 103)
             .unwrap();
         assert_eq!(run.status, RUNNING);
         assert_eq!(
@@ -1120,6 +1148,7 @@ mod tests {
                             "r",
                             None,
                             &[("k".into(), i.to_string())],
+                            1000 + i,
                         )
                     })
                 })
@@ -1179,5 +1208,43 @@ mod tests {
                 .iter()
                 .all(|s| s.status == ABORTED && s.finished_at.is_some())
         );
+    }
+
+    #[test]
+    fn prepare_respond_sets_pid_atomically_and_transfer_run_pid_checks_owner() {
+        let (_dir, db) = open();
+        create(&db, "r").unwrap();
+        db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            None,
+        )
+        .unwrap();
+        db.pause_run("r").unwrap();
+        assert_eq!(db.get_run("r").unwrap().pid, None);
+
+        let run = db.prepare_respond("r", None, &[], 500).unwrap();
+        assert_eq!(run.status, RUNNING);
+        assert_eq!(run.pid, Some(500));
+
+        // Wrong expected_pid does not transfer ownership.
+        assert!(!db.transfer_run_pid("r", 999, 600).unwrap());
+        assert_eq!(db.get_run("r").unwrap().pid, Some(500));
+
+        // Matching expected_pid transfers ownership.
+        assert!(db.transfer_run_pid("r", 500, 600).unwrap());
+        assert_eq!(db.get_run("r").unwrap().pid, Some(600));
+
+        // Non-running run does not transfer ownership even with matching pid.
+        db.finish_run("r", SUCCEEDED, Some(0), None).unwrap();
+        assert!(!db.transfer_run_pid("r", 600, 700).unwrap());
+        assert_eq!(db.get_run("r").unwrap().pid, Some(600));
     }
 }
