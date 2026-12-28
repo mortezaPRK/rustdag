@@ -43,6 +43,46 @@ pub struct StepSpec {
     pub outputs: BTreeMap<String, OutputExtract>,
     #[serde(rename = "loop")]
     pub loop_spec: Option<LoopSpec>,
+    pub wait: Option<WaitSpec>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WaitSpec {
+    pub prompt: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for WaitSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WaitVisitor;
+
+        impl<'de> Visitor<'de> for WaitVisitor {
+            type Value = WaitSpec;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`true` or `{ prompt: ... }`")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<WaitSpec, E> {
+                if v {
+                    Ok(WaitSpec::default())
+                } else {
+                    Err(E::custom("`wait` must be `true` or `{ prompt: ... }`"))
+                }
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<WaitSpec, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct WaitObj {
+                    prompt: Option<String>,
+                }
+                let obj = WaitObj::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(WaitSpec { prompt: obj.prompt })
+            }
+        }
+
+        deserializer.deserialize_any(WaitVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -286,13 +326,17 @@ fn check_body(
 
 fn check_step(step: &StepSpec) -> Result<()> {
     let id = &step.id;
-    match (&step.run, &step.loop_spec) {
-        (Some(_), Some(_)) => bail!("step `{id}` has both `run` and `loop`"),
-        (None, None) => bail!("step `{id}` needs `run` or `loop`"),
-        (None, Some(_)) if !step.outputs.is_empty() => {
-            bail!("step `{id}`: `outputs` is only valid with `run`")
-        }
-        _ => {}
+    let kinds = usize::from(step.run.is_some())
+        + usize::from(step.loop_spec.is_some())
+        + usize::from(step.wait.is_some());
+    if kinds == 0 {
+        bail!("step `{id}` needs `run`, `loop`, or `wait`");
+    }
+    if kinds > 1 {
+        bail!("step `{id}` can only have one of `run`, `loop`, or `wait`");
+    }
+    if step.run.is_none() && !step.outputs.is_empty() {
+        bail!("step `{id}`: `outputs` is only valid with `run`");
     }
     check_body(id, step.when.as_deref(), &step.outputs)
 }
@@ -489,11 +533,28 @@ mod tests {
                 "steps: [{id: a, run: x}]\non_exit: [{id: a, run: x}]",
                 "duplicate",
             ),
-            ("steps: [{id: a}]", "needs `run` or `loop`"),
+            ("steps: [{id: a}]", "needs `run`, `loop`, or `wait`"),
             (
                 "steps: [{id: a, run: x, loop: {max: 1, steps: [{id: b, run: x}]}}]",
-                "both",
+                "can only have one of `run`, `loop`, or `wait`",
             ),
+            (
+                "steps: [{id: a, wait: false}]",
+                "`wait` must be `true` or `{ prompt: ... }`",
+            ),
+            (
+                "steps: [{id: a, run: x, wait: true}]",
+                "can only have one of `run`, `loop`, or `wait`",
+            ),
+            (
+                "steps: [{id: a, wait: true, loop: {max: 1, steps: [{id: b, run: x}]}}]",
+                "can only have one of `run`, `loop`, or `wait`",
+            ),
+            (
+                "steps: [{id: a, wait: true, outputs: {k: {json: .x}}}]",
+                "`outputs` is only valid with `run`",
+            ),
+            ("steps: [{id: a, wait: {foo: 1}}]", "foo"),
             (
                 "steps: [{id: a, loop: {max: 0, steps: [{id: b, run: x}]}}]",
                 "at least 1",
@@ -545,6 +606,43 @@ mod tests {
             let message = error(yaml);
             assert!(message.contains(expected), "{yaml}\n  got: {message}");
         }
+    }
+
+    #[test]
+    fn parses_wait_steps() {
+        let spec = WorkflowSpec::parse(
+            r#"
+steps:
+  - id: approve_bool
+    wait: true
+  - id: approve_prompt
+    wait: { prompt: "Approve deploy?" }
+  - id: approve_empty
+    wait: {}
+  - id: retry
+    loop:
+      max: 2
+      steps:
+        - id: inner_wait
+          wait: { prompt: "Continue loop?" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.steps[0].wait, Some(WaitSpec { prompt: None }));
+        assert_eq!(
+            spec.steps[1].wait,
+            Some(WaitSpec {
+                prompt: Some("Approve deploy?".into())
+            })
+        );
+        assert_eq!(spec.steps[2].wait, Some(WaitSpec { prompt: None }));
+        let body = spec.steps[3].loop_spec.as_ref().unwrap();
+        assert_eq!(
+            body.steps[0].wait,
+            Some(WaitSpec {
+                prompt: Some("Continue loop?".into())
+            })
+        );
     }
 
     #[test]

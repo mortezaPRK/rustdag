@@ -1,6 +1,6 @@
 //! The SQLite store shared by every `rd` process.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS runs(
 CREATE TABLE IF NOT EXISTS step_runs(
     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
     iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
-    stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT);
+    stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT,
+    prompt TEXT);
 CREATE INDEX IF NOT EXISTS step_runs_by_step ON step_runs(run_id, step_id);
 CREATE TABLE IF NOT EXISTS outputs(
     run_id TEXT, step_id TEXT, iteration INTEGER, key TEXT, value TEXT,
@@ -26,6 +27,7 @@ CREATE TABLE IF NOT EXISTS outputs(
 ";
 
 pub const RUNNING: &str = "running";
+pub const WAITING: &str = "waiting";
 pub const SUCCEEDED: &str = "succeeded";
 pub const FAILED: &str = "failed";
 pub const ABORTED: &str = "aborted";
@@ -70,6 +72,8 @@ pub struct StepRun {
     pub stderr_path: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 pub struct NewStepRun<'a> {
@@ -179,6 +183,21 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
+        let has_prompt = {
+            let mut stmt = tx.prepare("PRAGMA table_info(step_runs)")?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, String>(1)? == "prompt" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_prompt {
+            tx.execute("ALTER TABLE step_runs ADD COLUMN prompt TEXT", [])?;
+        }
         tx.commit()?;
         Ok(conn)
     }
@@ -312,6 +331,72 @@ impl Db {
         })
     }
 
+    pub fn pause_run(&self, run_id: &str) -> Result<()> {
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE runs SET status = ?2, pid = NULL, finished_at = NULL
+                 WHERE run_id = ?1",
+                (run_id, WAITING),
+            )?;
+            if changed == 0 {
+                bail!("run `{run_id}` not found");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records a `waiting` step and returns its row ID.
+    pub fn insert_waiting_step_run(&self, step: &NewStepRun, prompt: Option<&str>) -> Result<i64> {
+        let path = |p: Option<&Path>| p.map(|p| p.to_string_lossy().into_owned());
+        self.write(|conn| {
+            conn.execute(
+                "INSERT INTO step_runs(run_id, step_id, loop_id, iteration, attempt, status,
+                     stdout_path, stderr_path, started_at, finished_at, prompt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+                (
+                    step.run_id,
+                    step.step_id,
+                    step.loop_id,
+                    step.iteration,
+                    step.attempt,
+                    WAITING,
+                    path(step.stdout_path),
+                    path(step.stderr_path),
+                    now(),
+                    prompt,
+                ),
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    pub fn pause_step_run(&self, id: i64) -> Result<()> {
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE step_runs SET status = ?2, exit_code = NULL, finished_at = NULL
+                 WHERE id = ?1",
+                (id, WAITING),
+            )?;
+            if changed == 0 {
+                bail!("step run {id} not found");
+            }
+            Ok(())
+        })
+    }
+
+    pub fn find_running_loop_step_run(&self, run_id: &str, step_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM step_runs
+                 WHERE run_id = ?1 AND step_id = ?2 AND loop_id IS NULL AND status = ?3
+                 ORDER BY id DESC LIMIT 1",
+                (run_id, step_id, RUNNING),
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn finish_step_run(&self, id: i64, status: &str, exit_code: Option<i32>) -> Result<()> {
         self.write(|conn| {
             let changed = conn.execute(
@@ -330,7 +415,7 @@ impl Db {
     pub fn list_step_runs(&self, run_id: &str) -> Result<Vec<StepRun>> {
         let mut stmt = self.conn.prepare(
             "SELECT step_id, loop_id, iteration, attempt, status, exit_code,
-                    stdout_path, stderr_path, started_at, finished_at
+                    stdout_path, stderr_path, started_at, finished_at, prompt
              FROM step_runs WHERE run_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([run_id], |row| {
@@ -345,6 +430,7 @@ impl Db {
                 stderr_path: row.get(7)?,
                 started_at: row.get(8)?,
                 finished_at: row.get(9)?,
+                prompt: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -380,15 +466,25 @@ impl Db {
         })
     }
 
-    /// Marks steps left `running` by a runner that no longer exists.
+    /// Marks steps left `running` or `waiting` by a runner that no longer exists.
     pub fn abort_running_steps(&self, run_id: &str) -> Result<()> {
         self.write(|conn| {
             conn.execute(
                 "UPDATE step_runs SET status = ?2, finished_at = ?3
-                 WHERE run_id = ?1 AND status = ?4",
-                (run_id, ABORTED, now(), RUNNING),
+                 WHERE run_id = ?1 AND status IN (?4, ?5)",
+                (run_id, ABORTED, now(), RUNNING, WAITING),
             )?;
             Ok(())
+        })
+    }
+
+    pub fn claim_waiting_for_stop(&self, run_id: &str, pid: u32) -> Result<bool> {
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE runs SET status = ?2, pid = ?3 WHERE run_id = ?1 AND status = ?4",
+                (run_id, RUNNING, pid, WAITING),
+            )?;
+            Ok(changed > 0)
         })
     }
 
@@ -459,6 +555,112 @@ impl Db {
                  WHERE run_id = ?1",
                 (run_id, RUNNING),
             )?;
+            self.get_run(run_id)
+        })
+    }
+
+    /// Records a response to a `waiting` step and moves the run back to `running`.
+    /// The check and updates are one transaction, so only one concurrent response wins.
+    pub fn prepare_respond(
+        &self,
+        run_id: &str,
+        step: Option<&str>,
+        outputs: &[(String, String)],
+    ) -> Result<RunRecord> {
+        struct WaitingRow {
+            id: i64,
+            step_id: String,
+            loop_id: Option<String>,
+            iteration: u32,
+        }
+
+        self.write(|conn| {
+            let run = self.get_run(run_id)?;
+            if run.status != WAITING {
+                bail!(
+                    "cannot respond to run `{run_id}`: it is {}, not waiting",
+                    run.status
+                );
+            }
+
+            let waiting: Vec<WaitingRow> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, step_id, loop_id, iteration FROM step_runs
+                     WHERE run_id = ?1 AND status = ?2 ORDER BY id",
+                )?;
+                let rows = stmt.query_map((run_id, WAITING), |row| {
+                    Ok(WaitingRow {
+                        id: row.get(0)?,
+                        step_id: row.get(1)?,
+                        loop_id: row.get(2)?,
+                        iteration: row.get(3)?,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+
+            let parent_loops: BTreeSet<&str> = waiting
+                .iter()
+                .filter_map(|r| r.loop_id.as_deref())
+                .collect();
+            let leaves: Vec<&WaitingRow> = waiting
+                .iter()
+                .filter(|r| !parent_loops.contains(r.step_id.as_str()))
+                .collect();
+
+            let leaf = match step {
+                Some(target) => match leaves.iter().find(|r| r.step_id == target) {
+                    Some(row) => *row,
+                    None => {
+                        if !WorkflowSpec::parse(&run.workflow_yaml)?.has_step(target) {
+                            bail!("run `{run_id}` has no step `{target}`");
+                        }
+                        bail!("step `{target}` is not waiting in run `{run_id}`");
+                    }
+                },
+                None => match leaves.as_slice() {
+                    [] => bail!("run `{run_id}` has no waiting step"),
+                    [only] => *only,
+                    _ => bail!("run `{run_id}` has multiple waiting steps; specify --step <id>"),
+                },
+            };
+
+            for (key, _) in outputs {
+                if !crate::expr::is_key(key) {
+                    bail!("invalid output key `{key}`");
+                }
+            }
+
+            for (key, value) in outputs {
+                conn.execute(
+                    "INSERT INTO outputs(run_id, step_id, iteration, key, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(run_id, step_id, iteration, key) DO UPDATE SET value = excluded.value",
+                    (run_id, &leaf.step_id, leaf.iteration, key, value),
+                )?;
+            }
+
+            conn.execute(
+                "UPDATE step_runs SET status = ?2, exit_code = 0, finished_at = ?3
+                 WHERE id = ?1",
+                (leaf.id, SUCCEEDED, now()),
+            )?;
+
+            if let Some(lid) = leaf.loop_id.as_deref() {
+                conn.execute(
+                    "UPDATE step_runs SET status = ?3
+                     WHERE run_id = ?1 AND step_id = ?2 AND loop_id IS NULL AND status = ?4",
+                    (run_id, lid, RUNNING, WAITING),
+                )?;
+            }
+
+            conn.execute(
+                "UPDATE runs SET status = ?2, pid = NULL, finished_at = NULL, error = NULL,
+                     exit_code = NULL
+                 WHERE run_id = ?1",
+                (run_id, RUNNING),
+            )?;
+
             self.get_run(run_id)
         })
     }
@@ -637,5 +839,345 @@ mod tests {
                 (None, None, None)
             );
         }
+    }
+
+    #[test]
+    fn migrates_preexisting_db_without_prompt_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE runs(
+                    run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
+                    params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
+                    started_at TEXT, finished_at TEXT);
+                 CREATE TABLE step_runs(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
+                    iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
+                    stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT);
+                 CREATE TABLE outputs(
+                    run_id TEXT, step_id TEXT, iteration INTEGER, key TEXT, value TEXT,
+                    PRIMARY KEY(run_id, step_id, iteration, key));",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        create(&db, "r").unwrap();
+        db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            Some("approve?"),
+        )
+        .unwrap();
+        let runs = db.list_step_runs("r").unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].prompt.as_deref(), Some("approve?"));
+
+        // Re-opening is idempotent.
+        let db2 = Db::open(&path).unwrap();
+        assert_eq!(
+            db2.list_step_runs("r").unwrap()[0].prompt.as_deref(),
+            Some("approve?")
+        );
+    }
+
+    #[test]
+    fn pause_run_and_waiting_step_preserve_prompt() {
+        let (_dir, db) = open();
+        create(&db, "r").unwrap();
+        db.update_run_pid("r", 1234).unwrap();
+        db.pause_run("r").unwrap();
+        let run = db.get_run("r").unwrap();
+        assert_eq!(run.status, WAITING);
+        assert_eq!(run.pid, None);
+        assert_eq!(run.finished_at, None);
+        assert!(db.pause_run("missing").is_err());
+
+        db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            Some("deploy to prod?"),
+        )
+        .unwrap();
+        let steps = db.list_step_runs("r").unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].status, WAITING);
+        assert_eq!(steps[0].finished_at, None);
+        assert_eq!(steps[0].prompt.as_deref(), Some("deploy to prod?"));
+        let json = serde_json::to_string(&steps[0]).unwrap();
+        assert!(json.contains("\"prompt\":\"deploy to prod?\""));
+
+        let id = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r",
+                step_id: "b",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        let b_json = serde_json::to_string(&db.list_step_runs("r").unwrap()[1]).unwrap();
+        assert!(!b_json.contains("\"prompt\""));
+        db.pause_step_run(id).unwrap();
+        assert_eq!(db.list_step_runs("r").unwrap()[1].status, WAITING);
+        assert!(db.pause_step_run(99999).is_err());
+    }
+
+    #[test]
+    fn prepare_respond_handles_single_explicit_errors_and_loops() {
+        let (_dir, db) = open();
+        let multi_yaml = "steps:\n  - id: a\n    run: x\n  - id: b\n    run: y\n  - id: l\n    loop:\n      max: 2\n      steps:\n        - id: inner\n          run: z\n";
+        let create_multi = |run_id: &str| {
+            db.create_run(&NewRun {
+                run_id,
+                workflow_name: Some("w"),
+                workflow_path: "/w.yaml",
+                workflow_yaml: multi_yaml,
+                params: &BTreeMap::new(),
+                pid: None,
+            })
+            .unwrap();
+        };
+
+        // Non-waiting run is rejected.
+        create_multi("r1");
+        let err = db.prepare_respond("r1", None, &[]).unwrap_err().to_string();
+        assert!(err.contains("it is running, not waiting"), "{err}");
+
+        // Waiting run with no waiting step.
+        db.pause_run("r1").unwrap();
+        let err = db.prepare_respond("r1", None, &[]).unwrap_err().to_string();
+        assert!(err.contains("no waiting step"), "{err}");
+
+        // Add waiting step `a`; test unknown step, non-waiting step, invalid output key.
+        db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: "r1",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            Some("hi"),
+        )
+        .unwrap();
+        let err = db
+            .prepare_respond("r1", Some("nope"), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no step `nope`"), "{err}");
+        let err = db
+            .prepare_respond("r1", Some("b"), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("step `b` is not waiting"), "{err}");
+        let err = db
+            .prepare_respond("r1", None, &[("bad-key!".into(), "v".into())])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid output key"), "{err}");
+        // Run is still waiting after failed attempts.
+        assert_eq!(db.get_run("r1").unwrap().status, WAITING);
+
+        // Respond without --step succeeds when there is a single waiting step.
+        let run = db
+            .prepare_respond("r1", None, &[("ok".into(), "yes".into())])
+            .unwrap();
+        assert_eq!(run.status, RUNNING);
+        let steps = db.list_step_runs("r1").unwrap();
+        assert_eq!(steps[0].status, SUCCEEDED);
+        assert_eq!(steps[0].exit_code, Some(0));
+        assert!(steps[0].finished_at.is_some());
+        assert_eq!(db.get_latest_outputs("r1").unwrap()["a"]["ok"], "yes");
+
+        // Multiple waiting steps require --step.
+        create_multi("r2");
+        db.pause_run("r2").unwrap();
+        for sid in ["a", "b"] {
+            db.insert_waiting_step_run(
+                &NewStepRun {
+                    run_id: "r2",
+                    step_id: sid,
+                    loop_id: None,
+                    iteration: 0,
+                    attempt: 1,
+                    stdout_path: None,
+                    stderr_path: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let err = db.prepare_respond("r2", None, &[]).unwrap_err().to_string();
+        assert!(err.contains("multiple waiting steps"), "{err}");
+        let run = db
+            .prepare_respond("r2", Some("b"), &[("k".into(), "val".into())])
+            .unwrap();
+        assert_eq!(run.status, RUNNING);
+        let steps = db.list_step_runs("r2").unwrap();
+        assert_eq!(steps[0].status, WAITING);
+        assert_eq!(steps[1].status, SUCCEEDED);
+        assert_eq!(db.get_latest_outputs("r2").unwrap()["b"]["k"], "val");
+
+        // Loop child wait + parent loop resume + find_running_loop_step_run.
+        create_multi("r3");
+        let loop_row_id = db
+            .insert_step_run(&NewStepRun {
+                run_id: "r3",
+                step_id: "l",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            })
+            .unwrap();
+        assert_eq!(
+            db.find_running_loop_step_run("r3", "l").unwrap(),
+            Some(loop_row_id)
+        );
+        db.pause_step_run(loop_row_id).unwrap();
+        assert_eq!(db.find_running_loop_step_run("r3", "l").unwrap(), None);
+        db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: "r3",
+                step_id: "inner",
+                loop_id: Some("l"),
+                iteration: 1,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            Some("continue?"),
+        )
+        .unwrap();
+        db.pause_run("r3").unwrap();
+
+        // Parent loop `l` is not a leaf, so omitting --step selects `inner`.
+        let run = db
+            .prepare_respond("r3", None, &[("ans".into(), "go".into())])
+            .unwrap();
+        assert_eq!(run.status, RUNNING);
+        assert_eq!(
+            db.find_running_loop_step_run("r3", "l").unwrap(),
+            Some(loop_row_id)
+        );
+        let steps = db.list_step_runs("r3").unwrap();
+        assert_eq!(steps[0].step_id, "l");
+        assert_eq!(steps[0].status, RUNNING);
+        assert_eq!(steps[1].step_id, "inner");
+        assert_eq!(steps[1].status, SUCCEEDED);
+        assert_eq!(db.get_latest_outputs("r3").unwrap()["inner"]["ans"], "go");
+    }
+
+    #[test]
+    fn only_one_concurrent_prepare_respond_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rd.db");
+        let db = Db::open(&path).unwrap();
+        create(&db, "r").unwrap();
+        db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: "r",
+                step_id: "a",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            None,
+        )
+        .unwrap();
+        db.pause_run("r").unwrap();
+
+        let won = std::thread::scope(|scope| {
+            let path = &path;
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    scope.spawn(move || {
+                        Db::open(path).unwrap().prepare_respond(
+                            "r",
+                            None,
+                            &[("k".into(), i.to_string())],
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(Result::is_ok)
+                .count()
+        });
+        assert_eq!(won, 1);
+    }
+
+    #[test]
+    fn claim_waiting_for_stop_and_abort_waiting_steps() {
+        let (_dir, db) = open();
+        create(&db, "r").unwrap();
+        assert!(!db.claim_waiting_for_stop("r", 99).unwrap());
+
+        db.insert_step_run(&NewStepRun {
+            run_id: "r",
+            step_id: "a",
+            loop_id: None,
+            iteration: 0,
+            attempt: 1,
+            stdout_path: None,
+            stderr_path: None,
+        })
+        .unwrap();
+        db.insert_waiting_step_run(
+            &NewStepRun {
+                run_id: "r",
+                step_id: "b",
+                loop_id: None,
+                iteration: 0,
+                attempt: 1,
+                stdout_path: None,
+                stderr_path: None,
+            },
+            Some("hold"),
+        )
+        .unwrap();
+        db.pause_run("r").unwrap();
+
+        assert!(db.claim_waiting_for_stop("r", 777).unwrap());
+        let run = db.get_run("r").unwrap();
+        assert_eq!(run.status, RUNNING);
+        assert_eq!(run.pid, Some(777));
+        // Second claim fails because it's already running.
+        assert!(!db.claim_waiting_for_stop("r", 888).unwrap());
+
+        db.abort_running_steps("r").unwrap();
+        let steps = db.list_step_runs("r").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(
+            steps
+                .iter()
+                .all(|s| s.status == ABORTED && s.finished_at.is_some())
+        );
     }
 }

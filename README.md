@@ -6,6 +6,7 @@ No server, UI or scheduler.
 
 - DAG steps with `depends` and conditional `when`
 - Native, bounded, multi-step loops
+- Human-in-the-loop `wait` steps with `rd respond`
 - Step outputs, from `$RD_OUTPUT_FILE` or JSON on stdout
 - `on_exit` cleanup, detached runs, `stop` and `retry`
 - `--json` on every command
@@ -22,10 +23,11 @@ cargo install --path .
 rd validate <workflow.yaml>
 rd start <workflow.yaml> [--run-id <id>] [--detach] [--param k=v]... [-- k=v ...]
 rd status <run-id>
-rd list [--status running|succeeded|failed|aborted]
+rd list [--status running|waiting|succeeded|failed|aborted]
 rd logs <run-id> [--step <id>]
 rd stop <run-id>
 rd retry <run-id> [--step <id>] [--detach]
+rd respond <run-id> [--step <id>] [--output k=v]... [--detach]
 ```
 
 The database is `~/.local/share/rustdag/rustdag.db`; override it with `--db` or `RUSTDAG_DB`.
