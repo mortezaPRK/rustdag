@@ -1082,3 +1082,61 @@ on_exit:
     let st = sandbox.status("pon");
     assert_eq!(step_rows(&st, "deploy").len(), 1);
 }
+
+#[test]
+fn every_completed_step_reports_timestamps_and_duration() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "timed.yaml",
+        r#"
+steps:
+  - id: skipped
+    when: "'a' == 'b'"
+    run: "true"
+  - id: fix
+    loop:
+      max: 1
+      steps:
+        - id: slow
+          run: sleep 0.2
+  - id: gate
+    depends: [fix]
+    wait: true
+"#,
+    );
+
+    sandbox.json(&["start", "timed.yaml", "--run-id", "timed"]);
+    let status = sandbox.status("timed");
+    let gate = step_rows(&status, "gate")[0];
+    assert!(gate["duration_ms"].is_null(), "{gate}");
+
+    sandbox.json(&["respond", "timed"]);
+    let status = sandbox.status("timed");
+    for step in status["steps"].as_array().unwrap() {
+        assert!(step["started_at"].is_string(), "{step}");
+        assert!(step["finished_at"].is_string(), "{step}");
+        assert!(step["duration_ms"].as_i64().unwrap() >= 0, "{step}");
+    }
+    assert!(step_rows(&status, "slow")[0]["duration_ms"].as_i64() >= Some(200));
+    let text = sandbox.rd(&["status", "timed"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("skipped  skipped ("), "{text}");
+}
+
+#[test]
+fn running_and_stopped_steps_report_durations() {
+    let sandbox = Sandbox::new();
+    sandbox.write("sleep.yaml", SLEEPER);
+    let _guard = StopOnDrop(&sandbox, "live");
+    sandbox.json(&["start", "sleep.yaml", "--run-id", "live", "--detach"]);
+    wait_until("the step to start", || sandbox.file("started").exists());
+
+    let step = step_rows(&sandbox.status("live"), "wait")[0].clone();
+    assert!(step["finished_at"].is_null(), "{step}");
+    assert!(step["duration_ms"].as_i64().unwrap() >= 0, "{step}");
+
+    sandbox.json(&["stop", "live"]);
+    let step = step_rows(&sandbox.status("live"), "wait")[0].clone();
+    assert!(step["finished_at"].is_string(), "{step}");
+    assert!(step["duration_ms"].is_i64(), "{step}");
+}

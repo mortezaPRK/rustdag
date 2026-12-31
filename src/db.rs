@@ -80,6 +80,8 @@ pub struct StepRun {
     pub stderr_path: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// Elapsed so far for a running step, absent while waiting.
+    pub duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
 }
@@ -121,6 +123,17 @@ pub fn expand_tilde(path: &Path) -> Result<PathBuf> {
 
 fn now() -> String {
     jiff::Timestamp::now().to_string()
+}
+
+/// Milliseconds between a step's start and its end, or now while it runs.
+fn duration_ms(status: &str, started_at: &str, finished_at: Option<&str>) -> Option<i64> {
+    let start: jiff::Timestamp = started_at.parse().ok()?;
+    let end = match finished_at {
+        Some(finished) => finished.parse().ok()?,
+        None if status == RUNNING => jiff::Timestamp::now(),
+        None => return None,
+    };
+    i64::try_from(end.duration_since(start).as_millis().max(0)).ok()
 }
 
 /// Run IDs name a log directory, so they must be a single path component.
@@ -655,18 +668,22 @@ impl Db {
              FROM step_runs WHERE run_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([run_id], |row| {
+            let status: String = row.get(5)?;
+            let started_at: String = row.get(9)?;
+            let finished_at: Option<String> = row.get(10)?;
             Ok(StepRun {
                 id: row.get(0)?,
                 step_id: row.get(1)?,
                 loop_id: row.get(2)?,
                 iteration: row.get(3)?,
                 attempt: row.get(4)?,
-                status: row.get(5)?,
+                duration_ms: duration_ms(&status, &started_at, finished_at.as_deref()),
+                status,
                 exit_code: row.get(6)?,
                 stdout_path: row.get(7)?,
                 stderr_path: row.get(8)?,
-                started_at: row.get(9)?,
-                finished_at: row.get(10)?,
+                started_at,
+                finished_at,
                 prompt: row.get(11)?,
             })
         })?;
@@ -928,6 +945,19 @@ mod tests {
         if status != RUNNING {
             db.finish_step_run(id, status, Some(0)).unwrap();
         }
+    }
+
+    #[test]
+    fn measures_step_durations() {
+        let start = "2026-01-01T00:00:00Z";
+        let later = Some("2026-01-01T00:00:01.5Z");
+        assert_eq!(duration_ms(SUCCEEDED, start, later), Some(1500));
+        assert_eq!(
+            duration_ms(SUCCEEDED, "2026-01-01T00:00:02Z", later),
+            Some(0)
+        );
+        assert!(duration_ms(RUNNING, start, None).unwrap() >= 0);
+        assert_eq!(duration_ms(WAITING, start, None), None);
     }
 
     #[test]
