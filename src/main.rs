@@ -4,6 +4,7 @@ mod process;
 mod runner;
 mod spec;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
@@ -47,6 +48,9 @@ enum Command {
         /// Wait for the lock key instead of failing
         #[arg(long)]
         wait_lock: bool,
+        /// Attach a tag to the run
+        #[arg(long = "tag", value_name = "K=V")]
+        tags: Vec<String>,
         /// Set a workflow parameter
         #[arg(long = "param", value_name = "K=V")]
         params: Vec<String>,
@@ -60,6 +64,12 @@ enum Command {
     List {
         #[arg(long)]
         status: Option<Status>,
+        /// Only runs with this tag; repeat to require several
+        #[arg(long = "tag", value_name = "K=V")]
+        tags: Vec<String>,
+        /// Show at most this many runs, newest first
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
     },
     /// Print the logs of a run
     Logs {
@@ -153,15 +163,26 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         || -> anyhow::Result<PathBuf> { Ok(std::path::absolute(db::db_path(cli.db.as_deref())?)?) };
     match cli.command {
         Command::Validate { workflow } => validate(&workflow, json),
-        Command::Status { run_id } => status(&open()?, &run_id, json),
-        Command::List { status } => list(&open()?, status, json),
-        Command::Logs { run_id, step } => logs(&open()?, &run_id, step.as_deref(), json),
+        Command::Status { run_id } => {
+            let db = open()?;
+            status(&db, &db.resolve_run_id(&run_id)?, json)
+        }
+        Command::List {
+            status,
+            tags,
+            limit,
+        } => list(&open()?, status, &tags, limit, json),
+        Command::Logs { run_id, step } => {
+            let db = open()?;
+            logs(&db, &db.resolve_run_id(&run_id)?, step.as_deref(), json)
+        }
         Command::Start {
             workflow,
             run_id,
             detach,
             lock_key,
             wait_lock,
+            tags,
             params,
             trailing_params,
         } => start(
@@ -172,12 +193,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 params: params.into_iter().chain(trailing_params).collect(),
                 lock_key,
                 wait_lock,
+                tags,
                 detach,
             },
             json,
         ),
         Command::Stop { run_id } => {
-            let status = runner::stop(&open()?, &run_id)?;
+            let db = open()?;
+            let run_id = db.resolve_run_id(&run_id)?;
+            let status = runner::stop(&db, &run_id)?;
             if json {
                 println!("{}", json!({ "run_id": run_id, "status": status }));
             } else {
@@ -239,19 +263,32 @@ struct StartOptions {
     params: Vec<String>,
     lock_key: Option<String>,
     wait_lock: bool,
+    tags: Vec<String>,
     detach: bool,
+}
+
+fn parse_pairs(what: &str, pairs: &[String]) -> anyhow::Result<Vec<(String, String)>> {
+    pairs
+        .iter()
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) => Ok((k.to_string(), v.to_string())),
+            None => bail!("invalid {what} `{p}`: expected K=V"),
+        })
+        .collect()
+}
+
+fn parse_tags(tags: &[String]) -> anyhow::Result<Vec<(String, String)>> {
+    let tags = parse_pairs("tag", tags)?;
+    if let Some((key, _)) = tags.iter().find(|(key, _)| !expr::is_key(key)) {
+        bail!("invalid tag key `{key}`: use letters, digits, `_`, `-` and `.`");
+    }
+    Ok(tags)
 }
 
 fn start(db_file: &Path, workflow: &Path, options: StartOptions, json: bool) -> anyhow::Result<()> {
     let detach = options.detach;
-    let params = options
-        .params
-        .iter()
-        .map(|p| match p.split_once('=') {
-            Some((k, v)) => Ok((k.to_string(), v.to_string())),
-            None => bail!("invalid parameter `{p}`: expected K=V"),
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let params = parse_pairs("parameter", &options.params)?;
+    let tags = parse_tags(&options.tags)?.into_iter().collect();
     let (spec, yaml) = WorkflowSpec::load(workflow)?;
     let params = spec.resolve_params(&params)?;
     let lock_key = options.lock_key.or_else(|| spec.lock_key(&params));
@@ -275,6 +312,7 @@ fn start(db_file: &Path, workflow: &Path, options: StartOptions, json: bool) -> 
             params: &params,
             pid: Some(std::process::id()),
             lock_key: lock_key.as_deref(),
+            tags: &tags,
         })
     })?;
     let generation = 1;
@@ -295,6 +333,7 @@ fn retry(
     json: bool,
 ) -> anyhow::Result<()> {
     let db = Db::open(db_file)?;
+    let run_id = &db.resolve_run_id(run_id)?;
     if !detach {
         runner::install_signal_handlers()?;
     }
@@ -318,14 +357,9 @@ fn respond(
     detach: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let outputs = outputs
-        .iter()
-        .map(|o| match o.split_once('=') {
-            Some((k, v)) => Ok((k.to_string(), v.to_string())),
-            None => bail!("invalid output `{o}`: expected K=V"),
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let outputs = parse_pairs("output", outputs)?;
     let db = Db::open(db_file)?;
+    let run_id = &db.resolve_run_id(run_id)?;
     if !detach {
         runner::install_signal_handlers()?;
     }
@@ -471,6 +505,9 @@ fn print_run(run: &RunRecord) {
     if let Some(key) = &run.lock_key {
         println!("lock:     {key}");
     }
+    if !run.tags.is_empty() {
+        println!("tags:     {}", format_tags(&run.tags));
+    }
     if let Some(code) = run.exit_code {
         println!("exit:     {code}");
     }
@@ -493,6 +530,11 @@ fn format_duration(ms: i64) -> String {
     }
 }
 
+fn format_tags(tags: &BTreeMap<String, String>) -> String {
+    let pairs: Vec<String> = tags.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    pairs.join(" ")
+}
+
 /// The step ID, with its iteration and attempt when they add information.
 fn step_label(step: &StepRun) -> String {
     let mut label = step.step_id.clone();
@@ -505,17 +547,30 @@ fn step_label(step: &StepRun) -> String {
     label
 }
 
-fn list(db: &Db, status: Option<Status>, json: bool) -> anyhow::Result<()> {
+fn list(
+    db: &Db,
+    status: Option<Status>,
+    tags: &[String],
+    limit: Option<usize>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let tags = parse_tags(tags)?;
     let status = status.and_then(|s| s.to_possible_value());
     runner::reconcile_all(db)?.1.iter().for_each(warn);
-    let runs = db.list_runs(status.as_ref().map(|s| s.get_name()))?;
+    let mut runs = db.list_runs(status.as_ref().map(|s| s.get_name()))?;
+    runs.retain(|run| tags.iter().all(|(k, v)| run.tags.get(k) == Some(v)));
+    runs.truncate(limit.unwrap_or(usize::MAX));
     if json {
         println!("{}", serde_json::to_string(&runs)?);
         return Ok(());
     }
     for run in runs {
+        let tags = match run.tags.is_empty() {
+            true => String::new(),
+            false => format!("  {}", format_tags(&run.tags)),
+        };
         println!(
-            "{}  {:<9}  {}  {}",
+            "{}  {:<9}  {}  {}{tags}",
             run.run_id,
             run.status,
             run.started_at,
