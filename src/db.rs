@@ -187,6 +187,8 @@ const RUN_COLUMNS: &str = "run_id, workflow_name, workflow_path, workflow_yaml, 
                            (SELECT json_group_object(key, value) FROM run_tags t \
                             WHERE t.run_id = runs.run_id)";
 
+const EXACT_RUN_ID_QUERY: &str = "SELECT run_id FROM runs WHERE run_id = ?1";
+
 fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
         run_id: row.get(0)?,
@@ -480,15 +482,22 @@ impl Db {
     /// The ID of the run that `input` names: itself, or the only run ID it
     /// is a prefix of.
     pub fn resolve_run_id(&self, input: &str) -> Result<String> {
-        // An exact match sorts first, so it wins over longer IDs.
+        // Tried first, as it uses the primary key while the prefix scan reads every run.
+        let exact = self
+            .conn
+            .query_row(EXACT_RUN_ID_QUERY, [input], |row| row.get(0))
+            .optional()?;
+        if let Some(run_id) = exact {
+            return Ok(run_id);
+        }
         let mut stmt = self.conn.prepare(
             "SELECT run_id FROM runs WHERE substr(run_id, 1, length(?1)) = ?1 AND ?1 != ''
-             ORDER BY run_id != ?1, run_id",
+             ORDER BY run_id",
         )?;
         let mut matches: Vec<String> = stmt
             .query_map([input], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        if matches.len() > 1 && matches[0] != input {
+        if matches.len() > 1 {
             bail!(
                 "run ID prefix `{input}` is ambiguous; it matches {}",
                 matches.join(", ")
@@ -1143,6 +1152,20 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("runs_by_lock_key"), "{plan}");
+    }
+
+    #[test]
+    fn looks_up_an_exact_run_id_by_index() {
+        let (_dir, db) = open();
+        let plan: String = db
+            .conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {EXACT_RUN_ID_QUERY}"),
+                ["r"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.starts_with("SEARCH"), "{plan}");
     }
 
     #[test]
