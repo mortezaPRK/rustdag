@@ -10,7 +10,7 @@ use anyhow::bail;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-use crate::db::{Db, NewRun, RunRecord, StepRun};
+use crate::db::{Db, LockHeld, NewRun, RunRecord, StepRun};
 use crate::runner::ExecMode;
 use crate::spec::{WorkflowSpec, topo_order};
 
@@ -41,6 +41,12 @@ enum Command {
         /// Run in the background and return immediately
         #[arg(long)]
         detach: bool,
+        /// Refuse to run alongside another run with this key [default: the workflow's `concurrency_key`]
+        #[arg(long, value_name = "KEY")]
+        lock_key: Option<String>,
+        /// Wait for the lock key instead of failing
+        #[arg(long)]
+        wait_lock: bool,
         /// Set a workflow parameter
         #[arg(long = "param", value_name = "K=V")]
         params: Vec<String>,
@@ -117,16 +123,26 @@ enum Status {
     Aborted,
 }
 
+/// The exit code when another run holds the lock key.
+const EXIT_LOCK_HELD: i32 = 2;
+
 fn main() {
     let cli = Cli::parse();
     let json = cli.json;
     if let Err(err) = run(cli) {
+        let held = err.downcast_ref::<LockHeld>();
         if json {
-            eprintln!("{}", serde_json::json!({ "error": format!("{err:#}") }));
+            let mut value = json!({ "error": format!("{err:#}") });
+            if let Some(held) = held {
+                value["code"] = json!("lock_held");
+                value["lock_key"] = json!(held.lock_key);
+                value["holder_run_id"] = json!(held.holder_run_id);
+            }
+            eprintln!("{value}");
         } else {
             eprintln!("error: {err:#}");
         }
-        std::process::exit(1);
+        std::process::exit(if held.is_some() { EXIT_LOCK_HELD } else { 1 });
     }
 }
 
@@ -144,12 +160,22 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             workflow,
             run_id,
             detach,
+            lock_key,
+            wait_lock,
             params,
             trailing_params,
-        } => {
-            let params: Vec<String> = params.into_iter().chain(trailing_params).collect();
-            start(&db_file()?, &workflow, run_id, &params, detach, json)
-        }
+        } => start(
+            &db_file()?,
+            &workflow,
+            StartOptions {
+                run_id,
+                params: params.into_iter().chain(trailing_params).collect(),
+                lock_key,
+                wait_lock,
+                detach,
+            },
+            json,
+        ),
         Command::Stop { run_id } => {
             let status = runner::stop(&open()?, &run_id)?;
             if json {
@@ -208,15 +234,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
-fn start(
-    db_file: &Path,
-    workflow: &Path,
+struct StartOptions {
     run_id: Option<String>,
-    params: &[String],
+    params: Vec<String>,
+    lock_key: Option<String>,
+    wait_lock: bool,
     detach: bool,
-    json: bool,
-) -> anyhow::Result<()> {
-    let params = params
+}
+
+fn start(db_file: &Path, workflow: &Path, options: StartOptions, json: bool) -> anyhow::Result<()> {
+    let detach = options.detach;
+    let params = options
+        .params
         .iter()
         .map(|p| match p.split_once('=') {
             Some((k, v)) => Ok((k.to_string(), v.to_string())),
@@ -225,19 +254,28 @@ fn start(
         .collect::<anyhow::Result<Vec<_>>>()?;
     let (spec, yaml) = WorkflowSpec::load(workflow)?;
     let params = spec.resolve_params(&params)?;
-    let run_id = run_id.unwrap_or_else(|| ulid::Ulid::generate().to_string());
+    let lock_key = options.lock_key.or_else(|| spec.lock_key(&params));
+    if lock_key.as_deref() == Some("") {
+        bail!("the lock key is empty");
+    }
+    let run_id = options
+        .run_id
+        .unwrap_or_else(|| ulid::Ulid::generate().to_string());
     let workflow_path = std::path::absolute(workflow)?;
     let db = Db::open(db_file)?;
     if !detach {
         runner::install_signal_handlers()?;
     }
-    db.create_run(&NewRun {
-        run_id: &run_id,
-        workflow_name: spec.name.as_deref(),
-        workflow_path: &workflow_path.to_string_lossy(),
-        workflow_yaml: &yaml,
-        params: &params,
-        pid: Some(std::process::id()),
+    runner::with_lock(&db, options.wait_lock, || {
+        db.create_run(&NewRun {
+            run_id: &run_id,
+            workflow_name: spec.name.as_deref(),
+            workflow_path: &workflow_path.to_string_lossy(),
+            workflow_yaml: &yaml,
+            params: &params,
+            pid: Some(std::process::id()),
+            lock_key: lock_key.as_deref(),
+        })
     })?;
     let generation = 1;
     if detach {
@@ -430,6 +468,9 @@ fn print_run(run: &RunRecord) {
         println!("workflow: {name}");
     }
     println!("status:   {}", run.status);
+    if let Some(key) = &run.lock_key {
+        println!("lock:     {key}");
+    }
     if let Some(code) = run.exit_code {
         println!("exit:     {code}");
     }

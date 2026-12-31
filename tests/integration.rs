@@ -1230,3 +1230,157 @@ fn status_and_list_reconcile_lazily_and_run_on_exit_once() {
     cleaned.sort();
     assert_eq!(cleaned, ["one", "three", "two"]);
 }
+
+const LOCKED: &str = r#"
+concurrency_key: deploy-${params.project}
+params:
+  project: app
+steps:
+  - id: work
+    run: |
+      touch started-$RD_RUN_ID
+      while [ ! -f release ]; do sleep 0.05; done
+on_exit:
+  - id: cleanup
+    run: echo "$RD_RUN_ID" >> exit-marker
+"#;
+
+fn assert_lock_held(sandbox: &Sandbox, args: &[&str], key: &str, holder: &str) {
+    let mut command = vec!["--json"];
+    command.extend(args);
+    let result = sandbox.rd(&command);
+    assert_eq!(result.status.code(), Some(2), "{}", describe(&result));
+    let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(error["code"], "lock_held");
+    assert_eq!(error["lock_key"], key);
+    assert_eq!(error["holder_run_id"], holder);
+    assert!(error["error"].is_string());
+}
+
+#[test]
+fn concurrency_key_is_single_flight_until_the_holder_ends() {
+    let sandbox = Sandbox::new();
+    sandbox.write("locked.yaml", LOCKED);
+    let _guard = StopOnDrop(&sandbox, "a");
+    sandbox.json(&["start", "locked.yaml", "--run-id", "a", "--detach"]);
+
+    for extra in [&[][..], &["--detach"][..]] {
+        let mut args = vec!["start", "locked.yaml", "--run-id", "b"];
+        args.extend(extra);
+        assert_lock_held(&sandbox, &args, "deploy-app", "a");
+    }
+    // Another key, from a parameter or the command line, is free.
+    let _other = StopOnDrop(&sandbox, "other");
+    let _manual = StopOnDrop(&sandbox, "manual");
+    sandbox.json(&[
+        "start",
+        "locked.yaml",
+        "--run-id",
+        "other",
+        "--detach",
+        "--param",
+        "project=web",
+    ]);
+    sandbox.json(&[
+        "start",
+        "locked.yaml",
+        "--run-id",
+        "manual",
+        "--detach",
+        "--lock-key",
+        "mine",
+    ]);
+    assert_eq!(sandbox.status("manual")["lock_key"], "mine");
+
+    let mut waiter = sandbox
+        .command(env!("CARGO_BIN_EXE_rd"))
+        .arg("--db")
+        .arg(sandbox.file("rd.db"))
+        .args(["start", "locked.yaml", "--run-id", "b", "--wait-lock"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!sandbox.file("started-b").exists());
+    assert!(waiter.try_wait().unwrap().is_none());
+    sandbox.write("release", "");
+    assert!(waiter.wait().unwrap().success());
+    assert_eq!(sandbox.status("b")["status"], "succeeded");
+}
+
+#[test]
+fn wait_lock_is_interrupted_by_a_signal() {
+    let sandbox = Sandbox::new();
+    sandbox.write("gate.yaml", "steps: [{id: gate, wait: true}]\n");
+    sandbox.json(&["start", "gate.yaml", "--run-id", "a", "--lock-key", "k"]);
+    // A waiting run holds its key.
+    let start = ["start", "gate.yaml", "--run-id", "b", "--lock-key", "k"];
+    assert_lock_held(&sandbox, &start, "k", "a");
+
+    for extra in [&[][..], &["--detach"][..]] {
+        let mut waiter = sandbox
+            .command(env!("CARGO_BIN_EXE_rd"))
+            .arg("--db")
+            .arg(sandbox.file("rd.db"))
+            .args(start)
+            .arg("--wait-lock")
+            .args(extra)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(waiter.try_wait().unwrap().is_none());
+        sandbox
+            .command("kill")
+            .args(["-INT", &waiter.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(!waiter.wait().unwrap().success());
+        assert_eq!(sandbox.json(&["list"]).as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn killed_holder_is_reclaimed_and_retry_respects_the_lock() {
+    let sandbox = Sandbox::new();
+    sandbox.write("locked.yaml", LOCKED);
+    let mut holder = sandbox
+        .command(env!("CARGO_BIN_EXE_rd"))
+        .arg("--db")
+        .arg(sandbox.file("rd.db"))
+        .args(["start", "locked.yaml", "--run-id", "dead"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the step to start", || {
+        sandbox.file("started-dead").exists()
+    });
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+
+    let _guard = StopOnDrop(&sandbox, "next");
+    sandbox.json(&["start", "locked.yaml", "--run-id", "next", "--detach"]);
+    assert_eq!(sandbox.status("dead")["status"], "aborted");
+    assert_eq!(sandbox.read("exit-marker"), "dead\n");
+    assert_lock_held(&sandbox, &["retry", "dead"], "deploy-app", "next");
+
+    // A run started after a reclaim is not treated as stopped.
+    sandbox.write("release", "");
+    wait_until("the next run to succeed", || {
+        sandbox.status("next")["status"] == "succeeded"
+    });
+    assert_eq!(sandbox.json(&["retry", "dead"])["status"], "succeeded");
+}
+
+#[test]
+fn concurrency_key_may_only_use_declared_params() {
+    let sandbox = Sandbox::new();
+    for key in ["${run.id}", "${params.nope}", "${HOME}"] {
+        sandbox.write(
+            "bad.yaml",
+            &format!("concurrency_key: \"{key}\"\nsteps: [{{id: a, run: x}}]\n"),
+        );
+        let result = sandbox.rd(&["validate", "bad.yaml"]);
+        assert!(!result.status.success(), "{key}: {}", describe(&result));
+    }
+}

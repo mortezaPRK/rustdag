@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::db::{
-    self, ABORTED, Db, FAILED, NewStepRun, RUNNING, RunRecord, SKIPPED, SUCCEEDED, WAITING,
+    self, ABORTED, Db, FAILED, LockHeld, NewStepRun, RUNNING, RunRecord, SKIPPED, SUCCEEDED,
+    WAITING,
 };
 use crate::expr::{EvalContext, extract_json_path, interpolate, parse_expr};
 use crate::process;
@@ -30,6 +31,8 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 const CLEANUP_BUDGET: Duration = Duration::from_secs(5);
 /// How long `rd stop` waits before killing the runner.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often `--wait-lock` tries again.
+const LOCK_POLL: Duration = Duration::from_millis(100);
 /// Present in the log directory once `on_exit` has completed.
 const ON_EXIT_MARKER: &str = "on_exit.done";
 /// The process group of the step that is running, for a runner that died.
@@ -171,6 +174,30 @@ pub fn detach(
     }
 }
 
+/// Repeats `attempt` for as long as it fails with [`LockHeld`] and either the
+/// holder turns out to be dead or `wait` is set.
+pub fn with_lock<T>(db: &Db, wait: bool, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        let error = match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let Some(held) = error.downcast_ref::<LockHeld>() else {
+            return Err(error);
+        };
+        let reclaimed = reconcile(db, &db.get_run(&held.holder_run_id)?)?;
+        if !reclaimed {
+            if !wait {
+                return Err(error);
+            }
+            std::thread::sleep(LOCK_POLL);
+        }
+        if stop_requested() {
+            bail!("interrupted while acquiring lock `{}`", held.lock_key);
+        }
+    }
+}
+
 /// Moves a run back to `running`, ready for `execute` in retry mode.
 pub fn prepare_retry(
     db: &Db,
@@ -178,7 +205,7 @@ pub fn prepare_retry(
     from_step: Option<&str>,
     pid: u32,
 ) -> Result<RunRecord> {
-    let run = db.prepare_retry(run_id, from_step, pid)?;
+    let run = with_lock(db, false, || db.prepare_retry(run_id, from_step, pid))?;
     remove_if_present(&db.log_dir_for_run(run_id).join(ON_EXIT_MARKER))?;
     Ok(run)
 }

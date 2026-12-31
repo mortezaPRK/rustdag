@@ -11,14 +11,15 @@ use serde::Serialize;
 use crate::process;
 use crate::spec::WorkflowSpec;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs(
     run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
     params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
     started_at TEXT, finished_at TEXT, pending_steps TEXT,
-    generation INTEGER NOT NULL DEFAULT 1, pid_start_time INTEGER);
+    generation INTEGER NOT NULL DEFAULT 1, pid_start_time INTEGER,
+    lock_key TEXT);
 CREATE TABLE IF NOT EXISTS step_runs(
     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
     iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
@@ -28,6 +29,12 @@ CREATE INDEX IF NOT EXISTS step_runs_by_step ON step_runs(run_id, step_id);
 CREATE TABLE IF NOT EXISTS outputs(
     run_id TEXT, step_id TEXT, iteration INTEGER, key TEXT, value TEXT,
     PRIMARY KEY(run_id, step_id, iteration, key));
+";
+
+/// Needs `runs.lock_key`, so it is created after the column is ensured.
+const LOCK_INDEX: &str = "
+CREATE UNIQUE INDEX IF NOT EXISTS runs_by_lock_key ON runs(lock_key)
+    WHERE status IN ('running', 'waiting');
 ";
 
 pub const RUNNING: &str = "running";
@@ -52,6 +59,7 @@ pub struct RunRecord {
     pub error: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    pub lock_key: Option<String>,
     #[serde(skip)]
     pub pending_steps_json: Option<String>,
     #[serde(skip)]
@@ -68,7 +76,27 @@ pub struct NewRun<'a> {
     pub workflow_yaml: &'a str,
     pub params: &'a BTreeMap<String, String>,
     pub pid: Option<u32>,
+    pub lock_key: Option<&'a str>,
 }
+
+/// Another run holds the lock key.
+#[derive(Debug)]
+pub struct LockHeld {
+    pub lock_key: String,
+    pub holder_run_id: String,
+}
+
+impl std::fmt::Display for LockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "lock `{}` is held by run `{}`",
+            self.lock_key, self.holder_run_id
+        )
+    }
+}
+
+impl std::error::Error for LockHeld {}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StepRun {
@@ -150,7 +178,7 @@ fn check_run_id(run_id: &str) -> Result<()> {
 
 const RUN_COLUMNS: &str = "run_id, workflow_name, workflow_path, workflow_yaml, params_json, \
                            status, pid, exit_code, error, started_at, finished_at, pending_steps, \
-                           generation, pid_start_time";
+                           generation, pid_start_time, lock_key";
 
 fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
@@ -168,6 +196,7 @@ fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
         pending_steps_json: row.get(11)?,
         generation: row.get(12)?,
         pid_start_time: row.get(13)?,
+        lock_key: row.get(14)?,
     })
 }
 
@@ -271,6 +300,29 @@ fn select_waiting_leaf(
     }
 }
 
+/// Fails with [`LockHeld`] if a running or waiting run has the key. The unique
+/// index enforces the same, but cannot say who the holder is.
+fn check_lock(conn: &Connection, lock_key: Option<&str>) -> Result<()> {
+    let Some(lock_key) = lock_key else {
+        return Ok(());
+    };
+    let holder: Option<String> = conn
+        .query_row(
+            "SELECT run_id FROM runs WHERE lock_key = ?1 AND status IN (?2, ?3)",
+            (lock_key, RUNNING, WAITING),
+            |row| row.get(0),
+        )
+        .optional()?;
+    match holder {
+        Some(holder_run_id) => Err(LockHeld {
+            lock_key: lock_key.to_string(),
+            holder_run_id,
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
 fn ensure_column(tx: &Transaction, table: &str, column: &str, col_type: &str) -> Result<()> {
     let has_col = {
         let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -348,6 +400,8 @@ impl Db {
         ensure_column(&tx, "runs", "pending_steps", "TEXT")?;
         ensure_column(&tx, "runs", "generation", "INTEGER NOT NULL DEFAULT 1")?;
         ensure_column(&tx, "runs", "pid_start_time", "INTEGER")?;
+        ensure_column(&tx, "runs", "lock_key", "TEXT")?;
+        tx.execute_batch(LOCK_INDEX)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(conn)
@@ -365,16 +419,27 @@ impl Db {
         Ok(value)
     }
 
-    /// Records a new run as `running`, refusing a run ID that is already used.
+    /// Records a new run as `running`, refusing a run ID that is already used
+    /// or a lock key that is held.
     pub fn create_run(&self, run: &NewRun) -> Result<()> {
         check_run_id(run.run_id)?;
         let params = serde_json::to_string(run.params)?;
         let pid_start_time = run.pid.and_then(process::start_time);
         self.write(|conn| {
+            let exists = || {
+                anyhow!(
+                    "run `{}` already exists; choose another --run-id",
+                    run.run_id
+                )
+            };
+            if get_run_on_conn(conn, run.run_id).is_ok() {
+                return Err(exists());
+            }
+            check_lock(conn, run.lock_key)?;
             conn.execute(
                 "INSERT INTO runs(run_id, workflow_name, workflow_path, workflow_yaml,
-                     params_json, status, pid, started_at, pid_start_time)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     params_json, status, pid, started_at, pid_start_time, lock_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 (
                     run.run_id,
                     run.workflow_name,
@@ -385,15 +450,9 @@ impl Db {
                     run.pid,
                     now(),
                     pid_start_time,
+                    run.lock_key,
                 ),
-            )
-            .map_err(|e| match e.sqlite_error_code() {
-                Some(ErrorCode::ConstraintViolation) => anyhow!(
-                    "run `{}` already exists; choose another --run-id",
-                    run.run_id
-                ),
-                _ => e.into(),
-            })?;
+            )?;
             Ok(())
         })
     }
@@ -835,6 +894,7 @@ impl Db {
                     run.status
                 );
             }
+            check_lock(conn, run.lock_key.as_deref())?;
             let pending_steps = if let Some(target) = from_step {
                 let spec = WorkflowSpec::parse(&run.workflow_yaml)?;
                 if !spec.has_step(target) {
@@ -960,6 +1020,7 @@ mod tests {
             workflow_yaml: YAML,
             params: &BTreeMap::new(),
             pid: None,
+            lock_key: None,
         })
     }
 
@@ -997,6 +1058,36 @@ mod tests {
         );
         assert!(duration_ms(RUNNING, start, None).unwrap() >= 0);
         assert_eq!(duration_ms(WAITING, start, None), None);
+    }
+
+    #[test]
+    fn holds_a_lock_key_while_running_or_waiting() {
+        let (_dir, db) = open();
+        let start = |run_id: &str| {
+            db.create_run(&NewRun {
+                run_id,
+                workflow_name: None,
+                workflow_path: "/w.yaml",
+                workflow_yaml: YAML,
+                params: &BTreeMap::new(),
+                pid: None,
+                lock_key: Some("k"),
+            })
+        };
+        start("a").unwrap();
+        db.pause_run("a", &[]).unwrap();
+        let held = start("b").unwrap_err();
+        assert_eq!(held.downcast_ref::<LockHeld>().unwrap().holder_run_id, "a");
+        // The index refuses a second holder even without the check.
+        let forced = db.conn.execute(
+            "INSERT INTO runs(run_id, status, lock_key) VALUES ('c', 'running', 'k')",
+            [],
+        );
+        assert!(forced.is_err());
+
+        db.finish_run("a", FAILED, None, None).unwrap();
+        start("b").unwrap();
+        assert!(db.prepare_retry("a", None, 1).unwrap_err().is::<LockHeld>());
     }
 
     #[test]
@@ -1247,6 +1338,7 @@ mod tests {
                 workflow_yaml: multi_yaml,
                 params: &BTreeMap::new(),
                 pid: None,
+                lock_key: None,
             })
             .unwrap();
         };
@@ -1705,6 +1797,7 @@ mod tests {
             workflow_yaml: multi_yaml,
             params: &BTreeMap::new(),
             pid: None,
+            lock_key: None,
         })
         .unwrap();
         let id_a = db
@@ -1827,6 +1920,7 @@ mod tests {
             workflow_yaml: two_waits_yaml,
             params: &BTreeMap::new(),
             pid: None,
+            lock_key: None,
         })
         .unwrap();
 
@@ -1935,6 +2029,7 @@ mod tests {
             workflow_yaml: two_waits_yaml,
             params: &BTreeMap::new(),
             pid: None,
+            lock_key: None,
         })
         .unwrap();
         let id_w1 = db
@@ -2010,6 +2105,7 @@ mod tests {
             workflow_yaml: yaml,
             params: &BTreeMap::new(),
             pid: Some(10),
+            lock_key: None,
         })
         .unwrap();
         db.set_pending_steps("r", &["a".into(), "b".into(), "c".into()])
@@ -2152,6 +2248,7 @@ steps:
             workflow_yaml: yaml,
             params: &BTreeMap::new(),
             pid: Some(10),
+            lock_key: None,
         })
         .unwrap();
         db.set_pending_steps("r", &["b".into()]).unwrap();

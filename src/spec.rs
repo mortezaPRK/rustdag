@@ -9,7 +9,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::expr::{is_json_path, is_key, is_name, parse_expr};
+use crate::expr::{EvalContext, interpolate, is_json_path, is_key, is_name, parse_expr};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +18,8 @@ pub struct WorkflowSpec {
     pub description: Option<String>,
     pub shell: Option<String>,
     pub working_dir: Option<String>,
+    /// Only one run at a time may hold the same key.
+    pub concurrency_key: Option<String>,
     #[serde(default)]
     pub params: BTreeMap<String, ParamDef>,
     #[serde(default)]
@@ -363,6 +365,38 @@ impl WorkflowSpec {
         self.shell.as_deref().unwrap_or("bash")
     }
 
+    /// The `concurrency_key` of a run with these parameters.
+    pub fn lock_key(&self, params: &BTreeMap<String, String>) -> Option<String> {
+        let ctx = EvalContext {
+            params: params.clone(),
+            ..EvalContext::default()
+        };
+        self.concurrency_key
+            .as_deref()
+            .map(|key| interpolate(key, &ctx))
+    }
+
+    fn check_concurrency_key(&self) -> Result<()> {
+        let Some(key) = &self.concurrency_key else {
+            return Ok(());
+        };
+        if key.is_empty() {
+            bail!("`concurrency_key` must not be empty");
+        }
+        for part in key.split("${").skip(1) {
+            let Some((body, _)) = part.split_once('}') else {
+                bail!("`concurrency_key`: missing `}}` after `${{`");
+            };
+            if !body
+                .strip_prefix("params.")
+                .is_some_and(|name| self.params.contains_key(name))
+            {
+                bail!("`concurrency_key` can only refer to declared parameters, not `${{{body}}}`");
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `id` names a top-level, loop child or `on_exit` step.
     pub fn has_step(&self, id: &str) -> bool {
         let in_loop = |s: &StepSpec| {
@@ -388,6 +422,7 @@ impl WorkflowSpec {
                     .with_context(|| format!("default of parameter `{name}`"))?;
             }
         }
+        self.check_concurrency_key()?;
         if self.steps.is_empty() {
             bail!("`steps` must not be empty");
         }
