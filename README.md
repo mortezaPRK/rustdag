@@ -11,6 +11,7 @@ No server, UI or scheduler.
 - `on_exit` cleanup, detached runs, `stop` and `retry`
 - Runs whose process died are detected and aborted
 - Single-flight runs with `concurrency_key` or `--lock-key`
+- Optional OpenTelemetry traces
 - `--json` on every command
 
 ## Install
@@ -88,5 +89,10 @@ on_exit:
 ```sh
 rd start build.yaml --param profile=release
 ```
+
+## Tracing
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (for example `http://localhost:4318`) to export one trace per run, with a
+span per step, over OTLP/HTTP JSON. Steps receive `TRACEPARENT`, so tools they start join the trace.
 
 See [SPEC.md](SPEC.md) for the full workflow format and semantics.

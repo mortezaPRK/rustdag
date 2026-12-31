@@ -3,6 +3,7 @@ mod expr;
 mod process;
 mod runner;
 mod spec;
+mod telemetry;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

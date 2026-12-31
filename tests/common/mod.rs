@@ -54,6 +54,14 @@ impl Sandbox {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env_remove("RUSTDAG_DB");
+        // Tracing is only on where a test asks for it.
+        for (name, _) in std::env::vars_os() {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            if lower.starts_with("otel_") || lower.starts_with("trace") || lower.ends_with("_proxy")
+            {
+                cmd.env_remove(name);
+            }
+        }
         cmd
     }
 
