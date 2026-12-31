@@ -6,8 +6,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use common::{Sandbox, describe};
+use common::{Sandbox, describe, wait_until};
 use serde_json::Value;
 
 const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
@@ -28,6 +29,10 @@ struct Collector {
 
 impl Collector {
     fn start() -> Self {
+        Self::answering_after(Duration::ZERO)
+    }
+
+    fn answering_after(delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
@@ -55,6 +60,7 @@ impl Collector {
                 }
                 request.body = serde_json::from_slice(&body).unwrap_or_default();
                 received.lock().unwrap().push(request);
+                std::thread::sleep(delay);
                 let _ = reader.get_mut().write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                 );
@@ -265,4 +271,50 @@ fn a_broken_collector_never_fails_a_run() {
     }
     // At most two timeouts per process, however many steps there are.
     assert!(started.elapsed() < std::time::Duration::from_secs(14));
+}
+
+/// A collector that answers, but slowly, must not use up the time that `on_exit`
+/// has once a run is stopped.
+#[test]
+fn a_slow_collector_does_not_cut_cleanup_short() {
+    let sandbox = Sandbox::new();
+    let cleanup: String = (1..=4)
+        .map(|i| format!("  - id: clean{i}\n    run: sleep 0.1; echo {i} >> $RD_RUN_ID.cleaned\n"))
+        .collect();
+    for (file, step) in [
+        ("running.yaml", "run: touch started; sleep 60"),
+        ("waiting.yaml", "wait: true"),
+    ] {
+        sandbox.write(
+            file,
+            &format!("name: flow\nsteps:\n  - id: main\n    {step}\non_exit:\n{cleanup}"),
+        );
+    }
+    let collector = Collector::answering_after(Duration::from_millis(1500));
+    let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url.as_str())];
+
+    // Stopped by its own runner, then by `rd stop` itself.
+    for (run_id, file, detach) in [
+        ("running", "running.yaml", &["--detach"][..]),
+        ("waiting", "waiting.yaml", &[]),
+    ] {
+        let mut args = vec!["start", file, "--run-id", run_id];
+        args.extend(detach);
+        let started = traced(&sandbox, &env, &args);
+        assert!(started.status.success(), "{}", describe(&started));
+        if run_id == "running" {
+            wait_until("the step to start", || sandbox.file("started").exists());
+        }
+        let before = collector.spans().len();
+
+        let stopped = traced(&sandbox, &env, &["stop", run_id]);
+
+        assert!(stopped.status.success(), "{}", describe(&stopped));
+        assert_eq!(sandbox.read(&format!("{run_id}.cleaned")), "1\n2\n3\n4\n");
+        let status = sandbox.status(run_id);
+        assert_eq!(status["status"], "aborted");
+        assert_eq!(status["error"], "stopped");
+        // `main`, four cleanup steps and the root, all in the last export.
+        wait_until("the spans", || collector.spans().len() == before + 6);
+    }
 }

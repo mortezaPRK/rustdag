@@ -178,7 +178,8 @@ and sets no trace variables.
 - A run has a root span (`rd.run_id`, `rd.workflow`, `rd.status`, `rd.tag.*`, `rd.param.*`; parameter
   values are exported as they are), sent when the run ends. Each step run, including loop, `wait`,
   skipped and `on_exit` steps, has a child span (`rd.step_id`, `rd.status`, `rd.attempt`,
-  `rd.iteration`, `rd.exit_code`, `rd.loop_id`), sent when it has finished.
+  `rd.iteration`, `rd.exit_code`, `rd.loop_id`), sent when it has finished. Nothing is sent during
+  `on_exit` or once a stop was requested: those spans follow after the run's final status is recorded.
 - Every step gets `TRACEPARENT` (and `TRACESTATE`) naming its own span; the step's `env` can override it.
 - The trace context is stored with the run: it continues the `TRACEPARENT` of the process that first
   executes it, or starts a new trace, so `respond`, `retry`, `stop` and reconciliation stay in the same

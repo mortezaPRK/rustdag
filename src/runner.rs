@@ -1031,7 +1031,12 @@ impl<'a> Runner<'a> {
             Outcome::Waiting { .. } => unreachable!("run_task does not return Waiting"),
         };
         self.db.finish_step_run(row, status, code)?;
-        if let Some(tracer) = self.tracer {
+        // An export here would eat into the time left to clean up and to record the
+        // outcome before `rd stop` kills the runner, so these spans go with the last one.
+        if let Some(tracer) = self.tracer
+            && !task.cleanup
+            && !stop_requested()
+        {
             tracer.steps_finished(self.db);
         }
         Ok(outcome)
