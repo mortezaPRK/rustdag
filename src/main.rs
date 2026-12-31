@@ -368,7 +368,11 @@ fn status(db: &Db, run_id: &str, json: bool) -> anyhow::Result<()> {
             .exit_code
             .map(|code| format!(" exit {code}"))
             .unwrap_or_default();
-        println!("  {}  {}{exit}", step_label(step), step.status);
+        let duration = step
+            .duration_ms
+            .map(|ms| format!(" ({})", format_duration(ms)))
+            .unwrap_or_default();
+        println!("  {}  {}{exit}{duration}", step_label(step), step.status);
         if let Some(prompt) = &step.prompt {
             println!("    prompt: {prompt}");
         }
@@ -407,6 +411,16 @@ fn print_run(run: &RunRecord) {
     println!("started:  {}", run.started_at);
     if let Some(finished) = &run.finished_at {
         println!("finished: {finished}");
+    }
+}
+
+fn format_duration(ms: i64) -> String {
+    let secs = ms / 1000;
+    match secs {
+        0 => format!("{ms}ms"),
+        1..60 => format!("{secs}.{}s", ms % 1000 / 100),
+        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
     }
 }
 
@@ -491,5 +505,18 @@ fn read_log(path: Option<&str>) -> anyhow::Result<String> {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(anyhow::Error::new(e).context(format!("cannot read log {path}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(12), "12ms");
+        assert_eq!(format_duration(1_250), "1.2s");
+        assert_eq!(format_duration(125_000), "2m 5s");
+        assert_eq!(format_duration(3_720_000), "1h 2m");
     }
 }

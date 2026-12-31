@@ -122,7 +122,9 @@ A list of cleanup steps, guaranteed to run on success, failure or `rd stop`.
   exists and returns `{ run_id, pid, status }` immediately.
 - `rd status <run-id>` - exits 0 whatever the run's state. Reports the run status
   (`running | waiting | succeeded | failed | aborted`), per-step status and exit codes, loop iteration, outputs
-  and log paths.
+  and log paths. Each step run has `started_at`, `finished_at` and `duration_ms`
+  (`finished_at - started_at`, never negative): the elapsed time so far while `running`, `null` while
+  `waiting`. A responded `wait` step's duration includes the time spent waiting.
 - `rd list [--status S]`
 - `rd logs <run-id> [--step <id>]`
 - `rd stop <run-id>` - terminates the active process group cleanly (or aborts a `waiting` run) and runs `on_exit`.
