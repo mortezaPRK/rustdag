@@ -43,15 +43,17 @@ cargo install --path .
 
 ```sh
 rd validate <workflow.yaml>
-rd start <workflow.yaml> [--run-id <id>] [--detach] [--lock-key <key>] [--wait-lock] [--param k=v]... [-- k=v ...]
+rd start <workflow.yaml> [--run-id <id>] [--detach] [--lock-key <key>] [--wait-lock] [--tag k=v]... [--param k=v]... [-- k=v ...]
 rd status <run-id>
-rd list [--status running|waiting|succeeded|failed|aborted]
+rd list [--status running|waiting|succeeded|failed|aborted] [--tag k=v]... [--limit N]
 rd logs <run-id> [--step <id>]
 rd stop <run-id>
 rd gc                      # alias: reconcile; abort runs whose process died
 rd retry <run-id> [--step <id>] [--detach]
 rd respond <run-id> [--step <id>] [--wait-id <id>] [--output k=v]... [--detach]
 ```
+
+A `<run-id>` may be shortened to an unambiguous prefix.
 
 The database is `~/.local/share/rustdag/rustdag.db`; override it with `--db` or `RUSTDAG_DB`.
 

@@ -1424,3 +1424,74 @@ fn concurrency_key_may_only_use_declared_params() {
         assert!(!result.status.success(), "{key}: {}", describe(&result));
     }
 }
+
+#[test]
+fn tags_are_shown_and_filter_the_list() {
+    let sandbox = Sandbox::new();
+    sandbox.write("gate.yaml", "steps: [{id: gate, wait: true}]\n");
+    sandbox.write("ok.yaml", "steps: [{id: a, run: 'true'}]\n");
+    let start = |file: &str, run_id: &str, tags: &[&str]| {
+        let mut args = vec!["start", file, "--run-id", run_id];
+        for tag in tags {
+            args.extend(["--tag", tag]);
+        }
+        sandbox.json(&args)
+    };
+    let started = start("gate.yaml", "a", &["ticket=T-1", "project=x"]);
+    assert_eq!(started["tags"]["ticket"], "T-1");
+    start("ok.yaml", "b", &["ticket=T-1", "note=a=b c"]);
+    start("ok.yaml", "c", &[]);
+
+    assert_eq!(sandbox.status("b")["tags"]["note"], "a=b c");
+    assert_eq!(sandbox.status("c")["tags"], serde_json::json!({}));
+    let ids = |args: &[&str]| -> Vec<String> {
+        let mut command = vec!["list"];
+        command.extend(args);
+        sandbox
+            .json(&command)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["run_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&["--tag", "ticket=T-1"]), ["b", "a"]);
+    assert_eq!(ids(&["--tag", "ticket=T-1", "--tag", "project=x"]), ["a"]);
+    assert_eq!(ids(&["--tag", "ticket=T-1", "--status", "waiting"]), ["a"]);
+    assert_eq!(ids(&["--tag", "ticket=T-1", "--limit", "1"]), ["b"]);
+    assert!(ids(&["--tag", "ticket=T-2"]).is_empty());
+    let text = sandbox.rd(&["list"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("project=x ticket=T-1"), "{text}");
+
+    let bad = sandbox.rd(&["start", "ok.yaml", "--run-id", "d", "--tag", "=v"]);
+    assert!(!bad.status.success(), "{}", describe(&bad));
+    assert_eq!(ids(&[]).len(), 3);
+}
+
+#[test]
+fn run_id_prefixes_work_in_every_run_command() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "flow.yaml",
+        "steps:\n  - id: gate\n    wait: true\n  - id: end\n    depends: [gate]\n    run: test -f ok\n",
+    );
+    for run_id in ["alpha-111", "alpha-222", "beta-333"] {
+        sandbox.json(&["start", "flow.yaml", "--run-id", run_id]);
+    }
+
+    let ambiguous = sandbox.rd(&["stop", "alpha"]);
+    assert!(!ambiguous.status.success(), "{}", describe(&ambiguous));
+    let error = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(error.contains("alpha-111, alpha-222"), "{error}");
+
+    assert_eq!(sandbox.status("b")["run_id"], "beta-333");
+    assert_eq!(sandbox.json(&["logs", "b"])["run_id"], "beta-333");
+    assert_eq!(sandbox.json(&["stop", "alpha-1"])["run_id"], "alpha-111");
+    let failed = sandbox.rd(&["respond", "b"]);
+    assert!(!failed.status.success(), "{}", describe(&failed));
+    sandbox.write("ok", "");
+    let retried = sandbox.json(&["retry", "be"]);
+    assert_eq!(retried["run_id"], "beta-333");
+    assert_eq!(retried["status"], "succeeded");
+}

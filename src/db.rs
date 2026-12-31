@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::types::Type;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 use crate::process;
 use crate::spec::WorkflowSpec;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs(
@@ -26,6 +27,8 @@ CREATE TABLE IF NOT EXISTS step_runs(
     stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT,
     prompt TEXT);
 CREATE INDEX IF NOT EXISTS step_runs_by_step ON step_runs(run_id, step_id);
+CREATE TABLE IF NOT EXISTS run_tags(
+    run_id TEXT, key TEXT, value TEXT, PRIMARY KEY(run_id, key));
 CREATE TABLE IF NOT EXISTS outputs(
     run_id TEXT, step_id TEXT, iteration INTEGER, key TEXT, value TEXT,
     PRIMARY KEY(run_id, step_id, iteration, key));
@@ -60,6 +63,7 @@ pub struct RunRecord {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub lock_key: Option<String>,
+    pub tags: BTreeMap<String, String>,
     #[serde(skip)]
     pub pending_steps_json: Option<String>,
     #[serde(skip)]
@@ -77,6 +81,7 @@ pub struct NewRun<'a> {
     pub params: &'a BTreeMap<String, String>,
     pub pid: Option<u32>,
     pub lock_key: Option<&'a str>,
+    pub tags: &'a BTreeMap<String, String>,
 }
 
 /// Another run holds the lock key.
@@ -178,7 +183,11 @@ fn check_run_id(run_id: &str) -> Result<()> {
 
 const RUN_COLUMNS: &str = "run_id, workflow_name, workflow_path, workflow_yaml, params_json, \
                            status, pid, exit_code, error, started_at, finished_at, pending_steps, \
-                           generation, pid_start_time, lock_key";
+                           generation, pid_start_time, lock_key, \
+                           (SELECT json_group_object(key, value) FROM run_tags t \
+                            WHERE t.run_id = runs.run_id)";
+
+const EXACT_RUN_ID_QUERY: &str = "SELECT run_id FROM runs WHERE run_id = ?1";
 
 fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
@@ -197,6 +206,8 @@ fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
         generation: row.get(12)?,
         pid_start_time: row.get(13)?,
         lock_key: row.get(14)?,
+        tags: serde_json::from_str(&row.get::<_, String>(15)?)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(15, Type::Text, Box::new(e)))?,
     })
 }
 
@@ -454,12 +465,48 @@ impl Db {
                     run.lock_key,
                 ),
             )?;
+            for (key, value) in run.tags {
+                conn.execute(
+                    "INSERT INTO run_tags(run_id, key, value) VALUES (?1, ?2, ?3)",
+                    (run.run_id, key, value),
+                )?;
+            }
             Ok(())
         })
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<RunRecord> {
         get_run_on_conn(&self.conn, run_id)
+    }
+
+    /// The ID of the run that `input` names: itself, or the only run ID it
+    /// is a prefix of.
+    pub fn resolve_run_id(&self, input: &str) -> Result<String> {
+        // Tried first, as it uses the primary key while the prefix scan reads every run.
+        let exact = self
+            .conn
+            .query_row(EXACT_RUN_ID_QUERY, [input], |row| row.get(0))
+            .optional()?;
+        if let Some(run_id) = exact {
+            return Ok(run_id);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id FROM runs WHERE substr(run_id, 1, length(?1)) = ?1 AND ?1 != ''
+             ORDER BY run_id",
+        )?;
+        let mut matches: Vec<String> = stmt
+            .query_map([input], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if matches.len() > 1 {
+            bail!(
+                "run ID prefix `{input}` is ambiguous; it matches {}",
+                matches.join(", ")
+            );
+        }
+        if matches.is_empty() {
+            bail!("run `{input}` not found");
+        }
+        Ok(matches.swap_remove(0))
     }
 
     /// Runs, newest first.
@@ -1022,6 +1069,7 @@ mod tests {
             params: &BTreeMap::new(),
             pid: None,
             lock_key: None,
+            tags: &BTreeMap::new(),
         })
     }
 
@@ -1073,6 +1121,7 @@ mod tests {
                 params: &BTreeMap::new(),
                 pid: None,
                 lock_key: Some("k"),
+                tags: &BTreeMap::new(),
             })
         };
         start("a").unwrap();
@@ -1103,6 +1152,36 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("runs_by_lock_key"), "{plan}");
+    }
+
+    #[test]
+    fn looks_up_an_exact_run_id_by_index() {
+        let (_dir, db) = open();
+        let plan: String = db
+            .conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {EXACT_RUN_ID_QUERY}"),
+                ["r"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.starts_with("SEARCH"), "{plan}");
+    }
+
+    #[test]
+    fn resolves_run_id_prefixes() {
+        let (_dir, db) = open();
+        for run_id in ["job", "job-1", "other"] {
+            create(&db, run_id).unwrap();
+        }
+        assert_eq!(db.resolve_run_id("job").unwrap(), "job");
+        assert_eq!(db.resolve_run_id("job-").unwrap(), "job-1");
+        assert_eq!(db.resolve_run_id("o").unwrap(), "other");
+        let ambiguous = db.resolve_run_id("jo").unwrap_err().to_string();
+        assert!(ambiguous.ends_with("it matches job, job-1"), "{ambiguous}");
+        for missing in ["", "Job", "%", "jobs"] {
+            assert!(db.resolve_run_id(missing).is_err(), "{missing}");
+        }
     }
 
     #[test]
@@ -1354,6 +1433,7 @@ mod tests {
                 params: &BTreeMap::new(),
                 pid: None,
                 lock_key: None,
+                tags: &BTreeMap::new(),
             })
             .unwrap();
         };
@@ -1813,6 +1893,7 @@ mod tests {
             params: &BTreeMap::new(),
             pid: None,
             lock_key: None,
+            tags: &BTreeMap::new(),
         })
         .unwrap();
         let id_a = db
@@ -1936,6 +2017,7 @@ mod tests {
             params: &BTreeMap::new(),
             pid: None,
             lock_key: None,
+            tags: &BTreeMap::new(),
         })
         .unwrap();
 
@@ -2045,6 +2127,7 @@ mod tests {
             params: &BTreeMap::new(),
             pid: None,
             lock_key: None,
+            tags: &BTreeMap::new(),
         })
         .unwrap();
         let id_w1 = db
@@ -2121,6 +2204,7 @@ mod tests {
             params: &BTreeMap::new(),
             pid: Some(10),
             lock_key: None,
+            tags: &BTreeMap::new(),
         })
         .unwrap();
         db.set_pending_steps("r", &["a".into(), "b".into(), "c".into()])
@@ -2264,6 +2348,7 @@ steps:
             params: &BTreeMap::new(),
             pid: Some(10),
             lock_key: None,
+            tags: &BTreeMap::new(),
         })
         .unwrap();
         db.set_pending_steps("r", &["b".into()]).unwrap();

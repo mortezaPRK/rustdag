@@ -24,6 +24,8 @@ step_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_
           iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER, prompt TEXT,
           stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT)
 
+run_tags(run_id TEXT, key TEXT, value TEXT, PRIMARY KEY(run_id, key))
+
 outputs(run_id TEXT, step_id TEXT, iteration INTEGER, key TEXT, value TEXT,
         PRIMARY KEY(run_id, step_id, iteration, key))
 ```
@@ -140,16 +142,19 @@ same host and in the same PID namespace.
 
 ## Commands
 - `rd validate <workflow.yaml>`
-- `rd start <workflow.yaml> [--run-id <id>] [--detach] [--lock-key <key>] [--wait-lock] [--param k=v]... [-- k=v ...]`
+- `rd start <workflow.yaml> [--run-id <id>] [--detach] [--lock-key <key>] [--wait-lock] [--tag k=v]... [--param k=v]... [-- k=v ...]`
   Generates a ULID if `--run-id` is omitted. A duplicate run ID is refused atomically in SQLite before
   anything is spawned. `--detach` runs in a new OS session (`setsid`), confirms that the run record
   exists and returns `{ run_id, pid, status }` immediately.
+  `--tag` attaches metadata, recorded atomically with the run; keys use letters, digits, `_`, `-` and
+  `.`, and the last value of a repeated key wins.
 - `rd status <run-id>` - exits 0 whatever the run's state. Reports the run status
   (`running | waiting | succeeded | failed | aborted`), per-step status and exit codes, loop iteration, outputs
   and log paths. Each step run has `started_at`, `finished_at` and `duration_ms`
   (`finished_at - started_at`, never negative): the elapsed time so far while `running`, `null` while
   `waiting`. A responded `wait` step's duration includes the time spent waiting.
-- `rd list [--status S]`
+- `rd list [--status S] [--tag k=v]... [--limit N]` - newest first; every `--tag` must match. Filters and
+  the limit apply after dead runs are reconciled. `list` and `status` JSON include a `tags` object.
 - `rd gc` (alias `reconcile`) - aborts runs whose owner process died; `--json` prints `{ reconciled: [run_id] }`.
 - `rd logs <run-id> [--step <id>]`
 - `rd stop <run-id>` - terminates the active process group cleanly (or aborts a `waiting` run) and runs `on_exit`.
@@ -159,6 +164,9 @@ same host and in the same PID namespace.
   step, marks it `succeeded`, and resumes the run.
 - Foreground `rd start`, `rd retry`, and `rd respond` exit 0 if the run `succeeded` or paused in
   `waiting`, non-zero if it `failed` or was `aborted`.
+
+Where a command takes a `<run-id>`, a prefix of it works too (case-sensitive). An exact ID wins over
+longer ones; a prefix matching several runs is an error that lists them.
 
 ## Engineering
 Rust stable, edition 2024. `rusqlite` (bundled), `clap` derive, `serde`. Errors are clear and actionable.
