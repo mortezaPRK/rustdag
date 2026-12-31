@@ -177,6 +177,9 @@ pub fn detach(
 /// Repeats `attempt` for as long as it fails with [`LockHeld`] and either the
 /// holder turns out to be dead or `wait` is set.
 pub fn with_lock<T>(db: &Db, wait: bool, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    // A detaching caller has no handlers yet, and may have inherited ignored
+    // signals. A wait has to be cancellable all the same.
+    let _signals = wait.then(ScopedSignals::install).transpose()?;
     loop {
         let error = match attempt() {
             Ok(value) => return Ok(value),

@@ -300,6 +300,11 @@ fn select_waiting_leaf(
     }
 }
 
+/// The statuses are literals, as in `LOCK_INDEX`: with bound parameters SQLite
+/// cannot use the partial index and scans every run.
+const LOCK_HOLDER_QUERY: &str =
+    "SELECT run_id FROM runs WHERE lock_key = ?1 AND status IN ('running', 'waiting')";
+
 /// Fails with [`LockHeld`] if a running or waiting run has the key. The unique
 /// index enforces the same, but cannot say who the holder is.
 fn check_lock(conn: &Connection, lock_key: Option<&str>) -> Result<()> {
@@ -307,11 +312,7 @@ fn check_lock(conn: &Connection, lock_key: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let holder: Option<String> = conn
-        .query_row(
-            "SELECT run_id FROM runs WHERE lock_key = ?1 AND status IN (?2, ?3)",
-            (lock_key, RUNNING, WAITING),
-            |row| row.get(0),
-        )
+        .query_row(LOCK_HOLDER_QUERY, [lock_key], |row| row.get(0))
         .optional()?;
     match holder {
         Some(holder_run_id) => Err(LockHeld {
@@ -1088,6 +1089,20 @@ mod tests {
         db.finish_run("a", FAILED, None, None).unwrap();
         start("b").unwrap();
         assert!(db.prepare_retry("a", None, 1).unwrap_err().is::<LockHeld>());
+    }
+
+    #[test]
+    fn looks_up_a_lock_holder_by_index() {
+        let (_dir, db) = open();
+        let plan: String = db
+            .conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {LOCK_HOLDER_QUERY}"),
+                ["k"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("runs_by_lock_key"), "{plan}");
     }
 
     #[test]

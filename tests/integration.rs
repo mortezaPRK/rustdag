@@ -1341,6 +1341,46 @@ fn wait_lock_is_interrupted_by_a_signal() {
 }
 
 #[test]
+fn detached_wait_is_cancelled_even_if_sigint_was_inherited_as_ignored() {
+    let sandbox = Sandbox::new();
+    sandbox.write("gate.yaml", "steps: [{id: gate, wait: true}]\n");
+    sandbox.json(&["start", "gate.yaml", "--run-id", "a", "--lock-key", "k"]);
+
+    let mut waiter = sandbox
+        .command("sh")
+        .args(["-c", r#"trap "" INT; exec "$@""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_rd"))
+        .arg("--db")
+        .arg(sandbox.file("rd.db"))
+        .args(["start", "gate.yaml", "--run-id", "b", "--lock-key", "k"])
+        .args(["--wait-lock", "--detach"])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(waiter.try_wait().unwrap().is_none());
+    sandbox
+        .command("kill")
+        .args(["-INT", &waiter.id().to_string()])
+        .status()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = waiter.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = waiter.kill();
+            panic!("the waiter ignored SIGINT");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert!(!status.success());
+    assert_eq!(sandbox.json(&["list"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn killed_holder_is_reclaimed_and_retry_respects_the_lock() {
     let sandbox = Sandbox::new();
     sandbox.write("locked.yaml", LOCKED);
