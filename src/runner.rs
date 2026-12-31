@@ -310,7 +310,13 @@ pub fn stop(db: &Db, run_id: &str) -> Result<String> {
                 kill(pid, libc::SIGKILL);
             }
         }
-        if db.claim_dead_run_for_stop(run_id, target_gen, run.pid, std::process::id())? {
+        if db.claim_dead_run_for_stop(
+            run_id,
+            target_gen,
+            run.pid,
+            run.pid_start_time,
+            std::process::id(),
+        )? {
             install_signal_handlers()?;
             return finalize_claimed_run(db, run_id, "stopped");
         }
@@ -328,7 +334,13 @@ pub fn reconcile(db: &Db, run: &RunRecord) -> Result<bool> {
         return Ok(false);
     }
     let _signals = ScopedSignals::install()?;
-    if !db.claim_dead_run_for_stop(&run.run_id, run.generation, run.pid, std::process::id())? {
+    if !db.claim_dead_run_for_stop(
+        &run.run_id,
+        run.generation,
+        run.pid,
+        run.pid_start_time,
+        std::process::id(),
+    )? {
         return Ok(false);
     }
     let reason = format!("owner process {pid} exited unexpectedly");

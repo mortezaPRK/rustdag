@@ -442,13 +442,15 @@ impl Db {
         run_id: &str,
         generation: i64,
         expected_pid: Option<u32>,
+        expected_start_time: Option<i64>,
         new_pid: u32,
     ) -> Result<bool> {
         let start_time = process::start_time(new_pid);
         self.write(|conn| {
             let changed = conn.execute(
                 "UPDATE runs SET pid = ?3, pid_start_time = ?6
-                 WHERE run_id = ?1 AND status = ?2 AND pid IS ?4 AND generation = ?5",
+                 WHERE run_id = ?1 AND status = ?2 AND pid IS ?4 AND generation = ?5
+                     AND pid_start_time IS ?7",
                 (
                     run_id,
                     RUNNING,
@@ -456,6 +458,7 @@ impl Db {
                     expected_pid,
                     generation,
                     start_time,
+                    expected_start_time,
                 ),
             )?;
             Ok(changed > 0)
@@ -960,6 +963,12 @@ mod tests {
         })
     }
 
+    /// Claims `r` for a caller whose snapshot has the stored start time.
+    fn claim_dead(db: &Db, generation: i64, pid: Option<u32>, new_pid: u32) -> Result<bool> {
+        let started = db.get_run("r")?.pid_start_time;
+        db.claim_dead_run_for_stop("r", generation, pid, started, new_pid)
+    }
+
     fn step(db: &Db, step_id: &str, iteration: u32, status: &str) {
         let id = db
             .insert_step_run(&NewStepRun {
@@ -1051,7 +1060,7 @@ mod tests {
         let (_dir, db) = open();
         create(&db, "r").unwrap();
         create(&db, "s").unwrap();
-        assert!(db.claim_dead_run_for_stop("r", 1, None, 42).unwrap());
+        assert!(claim_dead(&db, 1, None, 42).unwrap());
         db.finish_run("r", FAILED, Some(2), Some("boom")).unwrap();
         let run = db.get_run("r").unwrap();
         assert_eq!((run.pid, run.exit_code), (Some(42), Some(2)));
@@ -1179,7 +1188,7 @@ mod tests {
     fn pause_run_and_waiting_step_preserve_prompt() {
         let (_dir, db) = open();
         create(&db, "r").unwrap();
-        assert!(db.claim_dead_run_for_stop("r", 1, None, 1234).unwrap());
+        assert!(claim_dead(&db, 1, None, 1234).unwrap());
         let run = db.pause_run("r", &[]).unwrap();
         assert_eq!(run.status, WAITING);
         assert_eq!(run.pid, None);
@@ -1570,20 +1579,35 @@ mod tests {
     }
 
     #[test]
+    fn a_claimer_reusing_the_dead_pid_cannot_be_claimed_over() {
+        let (_dir, db) = open();
+        create(&db, "r").unwrap();
+        // The dead owner had the PID that the first claimer has now.
+        let me = std::process::id();
+        db.conn
+            .execute("UPDATE runs SET pid = ?1, pid_start_time = 1", [me])
+            .unwrap();
+        let claim = || db.claim_dead_run_for_stop("r", 1, Some(me), Some(1), me);
+
+        assert!(claim().unwrap());
+        assert!(!claim().unwrap());
+    }
+
+    #[test]
     fn claim_dead_run_for_stop_and_claim_exec_pid_enforce_ownership() {
         let (_dir, db) = open();
         create(&db, "r").unwrap();
 
         // Initially pid is NULL: claim_dead_run_for_stop with None succeeds, Some fails.
-        assert!(!db.claim_dead_run_for_stop("r", 1, Some(10), 20).unwrap());
-        assert!(db.claim_dead_run_for_stop("r", 1, None, 20).unwrap());
+        assert!(!claim_dead(&db, 1, Some(10), 20).unwrap());
+        assert!(claim_dead(&db, 1, None, 20).unwrap());
         assert_eq!(db.get_run("r").unwrap().pid, Some(20));
 
         // Wrong expected pid or wrong generation fails, matching succeeds.
-        assert!(!db.claim_dead_run_for_stop("r", 1, None, 30).unwrap());
-        assert!(!db.claim_dead_run_for_stop("r", 1, Some(99), 30).unwrap());
-        assert!(!db.claim_dead_run_for_stop("r", 2, Some(20), 30).unwrap());
-        assert!(db.claim_dead_run_for_stop("r", 1, Some(20), 30).unwrap());
+        assert!(!claim_dead(&db, 1, None, 30).unwrap());
+        assert!(!claim_dead(&db, 1, Some(99), 30).unwrap());
+        assert!(!claim_dead(&db, 2, Some(20), 30).unwrap());
+        assert!(claim_dead(&db, 1, Some(20), 30).unwrap());
         assert_eq!(db.get_run("r").unwrap().pid, Some(30));
 
         // claim_exec_pid with owner_pid = None requires exact match on my_pid and generation.
@@ -1601,7 +1625,7 @@ mod tests {
 
         // Non-running run cannot be claimed by either helper.
         db.pause_run("r", &[]).unwrap();
-        assert!(!db.claim_dead_run_for_stop("r", 1, None, 50).unwrap());
+        assert!(!claim_dead(&db, 1, None, 50).unwrap());
         assert!(!db.claim_exec_pid("r", 1, Some(40), 50).unwrap());
         assert!(!db.claim_exec_pid("r", 1, None, 50).unwrap());
     }
@@ -1640,7 +1664,7 @@ mod tests {
         // Stale generation 1 cannot transfer or claim.
         assert!(!db.transfer_run_pid("r", 1, 100, 101).unwrap());
         assert!(!db.claim_exec_pid("r", 1, Some(100), 101).unwrap());
-        assert!(!db.claim_dead_run_for_stop("r", 1, Some(100), 102).unwrap());
+        assert!(!claim_dead(&db, 1, Some(100), 102).unwrap());
 
         // Matching generation 2 succeeds.
         assert!(db.transfer_run_pid("r", 2, 100, 101).unwrap());
@@ -1666,8 +1690,8 @@ mod tests {
         // prepare_respond increments generation to 3.
         let resumed = db.prepare_respond("r", None, None, &[], 300).unwrap();
         assert_eq!(resumed.generation, 3);
-        assert!(!db.claim_dead_run_for_stop("r", 2, Some(300), 301).unwrap());
-        assert!(db.claim_dead_run_for_stop("r", 3, Some(300), 301).unwrap());
+        assert!(!claim_dead(&db, 2, Some(300), 301).unwrap());
+        assert!(claim_dead(&db, 3, Some(300), 301).unwrap());
     }
 
     #[test]
