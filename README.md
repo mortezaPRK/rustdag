@@ -9,6 +9,7 @@ No server, UI or scheduler.
 - Human-in-the-loop `wait` steps with `rd respond`
 - Step outputs, from `$RD_OUTPUT_FILE` or JSON on stdout
 - `on_exit` cleanup, detached runs, `stop` and `retry`
+- Runs whose process died are detected and aborted
 - `--json` on every command
 
 ## Install
@@ -46,6 +47,7 @@ rd status <run-id>
 rd list [--status running|waiting|succeeded|failed|aborted]
 rd logs <run-id> [--step <id>]
 rd stop <run-id>
+rd gc                      # alias: reconcile; abort runs whose process died
 rd retry <run-id> [--step <id>] [--detach]
 rd respond <run-id> [--step <id>] [--wait-id <id>] [--output k=v]... [--detach]
 ```

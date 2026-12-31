@@ -16,6 +16,7 @@ use crate::db::{
     self, ABORTED, Db, FAILED, NewStepRun, RUNNING, RunRecord, SKIPPED, SUCCEEDED, WAITING,
 };
 use crate::expr::{EvalContext, extract_json_path, interpolate, parse_expr};
+use crate::process;
 use crate::spec::{
     LoopSpec, OnExhaust, OnExitStepSpec, OutputExtract, StepSpec, WaitSpec, WorkflowSpec,
     topo_order,
@@ -52,6 +53,33 @@ fn stop_signals() -> libc::sigset_t {
         libc::sigaddset(&mut set, libc::SIGTERM);
         libc::sigaddset(&mut set, libc::SIGINT);
         set
+    }
+}
+
+/// Installs the handlers for as long as it lives, so that cleaning up after
+/// another run does not change how the rest of this process reacts to signals.
+struct ScopedSignals([libc::sigaction; 2]);
+
+impl ScopedSignals {
+    fn install() -> Result<Self> {
+        // SAFETY: a null new action only reads the current one.
+        let previous = [libc::SIGTERM, libc::SIGINT].map(|signal| unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut old);
+            old
+        });
+        let guard = Self(previous);
+        install_signal_handlers()?;
+        Ok(guard)
+    }
+}
+
+impl Drop for ScopedSignals {
+    fn drop(&mut self) {
+        for (signal, old) in [libc::SIGTERM, libc::SIGINT].into_iter().zip(&self.0) {
+            // SAFETY: `old` was filled in by `sigaction`.
+            unsafe { libc::sigaction(signal, old, std::ptr::null_mut()) };
+        }
     }
 }
 
@@ -224,7 +252,8 @@ pub fn stop(db: &Db, run_id: &str) -> Result<String> {
         }
         if run.status == WAITING {
             if db.claim_waiting_for_stop(run_id, target_gen, std::process::id())? {
-                return finalize_claimed_run(db, run_id);
+                install_signal_handlers()?;
+                return finalize_claimed_run(db, run_id, "stopped");
             }
             continue;
         }
@@ -240,14 +269,14 @@ pub fn stop(db: &Db, run_id: &str) -> Result<String> {
         let pid = run
             .pid
             .and_then(|p| libc::pid_t::try_from(p).ok())
-            .filter(|&p| p > 1 && alive(p));
+            .filter(|&p| p > 1 && process::alive(p, run.pid_start_time));
         if let Some(pid) = pid {
             kill(pid, libc::SIGTERM);
             let deadline = Instant::now() + STOP_TIMEOUT;
             while Instant::now() < deadline {
                 // Checked before the status, so a runner that exits in between is
                 // not mistaken for one that died while running.
-                let gone = !alive(pid);
+                let gone = !process::alive(pid, run.pid_start_time);
                 let current = db.get_run(run_id)?;
                 if current.generation != target_gen {
                     return Ok(current.status);
@@ -266,7 +295,7 @@ pub fn stop(db: &Db, run_id: &str) -> Result<String> {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            if alive(pid) {
+            if process::alive(pid, run.pid_start_time) {
                 let current = db.get_run(run_id)?;
                 if current.generation != target_gen {
                     return Ok(current.status);
@@ -282,36 +311,72 @@ pub fn stop(db: &Db, run_id: &str) -> Result<String> {
             }
         }
         if db.claim_dead_run_for_stop(run_id, target_gen, run.pid, std::process::id())? {
-            return finalize_claimed_run(db, run_id);
+            install_signal_handlers()?;
+            return finalize_claimed_run(db, run_id, "stopped");
         }
     }
 }
 
+/// Aborts a `running` run whose owner process is gone. Returns whether it did;
+/// of concurrent callers only the one that claims the run cleans up after it.
+pub fn reconcile(db: &Db, run: &RunRecord) -> Result<bool> {
+    let Some(pid) = run.pid else {
+        return Ok(false);
+    };
+    let alive = libc::pid_t::try_from(pid).is_ok_and(|pid| process::alive(pid, run.pid_start_time));
+    if run.status != RUNNING || alive {
+        return Ok(false);
+    }
+    let _signals = ScopedSignals::install()?;
+    if !db.claim_dead_run_for_stop(&run.run_id, run.generation, run.pid, std::process::id())? {
+        return Ok(false);
+    }
+    let reason = format!("owner process {pid} exited unexpectedly");
+    finalize_claimed_run(db, &run.run_id, &reason)?;
+    Ok(true)
+}
+
+/// Reconciles every run whose owner died, going on past failures. Returns the
+/// IDs of the aborted runs and the failures.
+pub fn reconcile_all(db: &Db) -> Result<(Vec<String>, Vec<anyhow::Error>)> {
+    let (mut aborted, mut errors) = (Vec::new(), Vec::new());
+    for run in db.list_runs(Some(RUNNING))? {
+        // A signal received while cleaning up ends the sweep.
+        if stop_requested() {
+            break;
+        }
+        match reconcile(db, &run) {
+            Ok(true) => aborted.push(run.run_id),
+            Ok(false) => {}
+            Err(e) => errors.push(e.context(format!("cannot reconcile run `{}`", run.run_id))),
+        }
+    }
+    Ok((aborted, errors))
+}
+
 /// Cleans up after a runner that can no longer do so itself.
 /// Caller must have already atomically set `status = RUNNING, pid = std::process::id()`.
-fn finalize_claimed_run(db: &Db, run_id: &str) -> Result<String> {
-    install_signal_handlers()?;
+fn finalize_claimed_run(db: &Db, run_id: &str, reason: &str) -> Result<String> {
     let run = db.get_run(run_id)?;
-    // Enforce CLEANUP_BUDGET on `on_exit` steps when stopping a waiting or dead run.
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
     let log_dir = db.log_dir_for_run(run_id);
     let pgid_file = log_dir.join(PGID_FILE);
     if let Some(pgid) = std::fs::read_to_string(&pgid_file)
         .ok()
-        .and_then(|s| s.parse::<libc::pid_t>().ok())
-        .filter(|&p| p > 1)
+        .and_then(|s| parse_pgid(&s))
     {
         terminate_group(pgid, None);
     }
     remove_if_present(&pgid_file)?;
     db.abort_running_steps(run_id)?;
-    let mut error = "stopped".to_string();
+    let mut error = reason.to_string();
     if !log_dir.join(ON_EXIT_MARKER).exists() {
         match Runner::new(db, run) {
-            Ok(runner) => {
+            Ok(mut runner) => {
+                // Enforce CLEANUP_BUDGET, as for a runner that was told to stop.
+                runner.stopping = true;
                 runner.run_on_exit();
             }
-            Err(e) => error = format!("stopped; cannot run on_exit: {e:#}"),
+            Err(e) => error = format!("{reason}; cannot run on_exit: {e:#}"),
         }
     }
     let finished = db.finish_run(run_id, ABORTED, None, Some(&error))?;
@@ -323,8 +388,18 @@ fn kill(pid: libc::pid_t, signal: libc::c_int) -> bool {
     unsafe { libc::kill(pid, signal) == 0 }
 }
 
-fn alive(pid: libc::pid_t) -> bool {
-    kill(pid, 0)
+/// The group recorded in `PGID_FILE`, unless its leader's PID now belongs to
+/// another process, as after a reboot.
+fn parse_pgid(content: &str) -> Option<libc::pid_t> {
+    let mut fields = content.split_whitespace();
+    let pgid: libc::pid_t = fields.next()?.parse().ok().filter(|&p| p > 1)?;
+    let started = fields.next().and_then(|f| f.parse::<i64>().ok());
+    let reused = started.is_some()
+        && u32::try_from(pgid)
+            .ok()
+            .and_then(process::start_time)
+            .is_some_and(|now| Some(now) != started);
+    (!reused).then_some(pgid)
 }
 
 /// `SIGTERM`, then `SIGKILL` for whatever is left after `KILL_GRACE`.
@@ -336,7 +411,7 @@ fn terminate_group(pgid: libc::pid_t, mut leader: Option<&mut Child>) {
             // Reap the leader so that it does not keep the group alive.
             let _ = child.try_wait();
         }
-        if !alive(-pgid) {
+        if !process::exists(-pgid) {
             break;
         }
         std::thread::sleep(POLL);
@@ -427,6 +502,8 @@ struct Runner<'a> {
     workflow_path: PathBuf,
     log_dir: PathBuf,
     cleanup_deadline: Cell<Option<Instant>>,
+    /// Cleaning up a run that is being aborted, without a signal saying so.
+    stopping: bool,
 }
 
 impl<'a> Runner<'a> {
@@ -447,6 +524,7 @@ impl<'a> Runner<'a> {
             run_id: run.run_id,
             log_dir,
             cleanup_deadline: Cell::new(None),
+            stopping: false,
         })
     }
 
@@ -944,7 +1022,10 @@ impl<'a> Runner<'a> {
             .with_context(|| format!("cannot run `{}` in {}", self.spec.shell(), dir.display()))?;
 
         let pgid_file = self.log_dir.join(PGID_FILE);
-        let _ = std::fs::write(&pgid_file, child.id().to_string());
+        let started = process::start_time(child.id())
+            .map(|s| format!(" {s}"))
+            .unwrap_or_default();
+        let _ = std::fs::write(&pgid_file, format!("{}{started}", child.id()));
         let status = self.wait(&mut child, task.cleanup);
         let _ = std::fs::remove_file(&pgid_file);
         let Some(status) = status? else {
@@ -973,7 +1054,7 @@ impl<'a> Runner<'a> {
                 }
                 return Ok((!aborted).then_some(status));
             }
-            let abort = stop_requested() && {
+            let abort = (self.stopping && cleanup || stop_requested()) && {
                 !cleanup || {
                     let deadline = self
                         .cleanup_deadline

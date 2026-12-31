@@ -17,7 +17,7 @@ SQLite WAL and `busy_timeout`; writes use `BEGIN IMMEDIATE`, so several processe
 ```sql
 runs(run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
      params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
-     started_at TEXT, finished_at TEXT)
+     started_at TEXT, finished_at TEXT, pid_start_time INTEGER)
 
 step_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
           iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER, prompt TEXT,
@@ -112,7 +112,18 @@ step is reached.
   `run:` rather than interpolating directly into shell source.
 
 ### `on_exit`
-A list of cleanup steps, guaranteed to run on success, failure or `rd stop`.
+A list of cleanup steps, guaranteed to run on success, failure or `rd stop`, and when a dead run is
+reconciled.
+
+## Dead runners
+A `running` run whose owner process is gone (killed, out of memory, reboot) is reconciled: its step
+process group is terminated, `on_exit` runs (within the same time budget as for `rd stop`), and the run
+becomes `aborted` with `finished_at` set and the error `owner process <pid> exited unexpectedly`.
+The owner is identified by its PID and process start time, so a zombie or an unrelated process that
+reuses the PID does not count as alive. Rows without a start time only check that the PID exists.
+`rd gc` reconciles all runs; `rd status` reconciles the run it shows and `rd list` all runs before
+printing. Of concurrent callers only one cleans up. All processes sharing a database must be on the
+same host and in the same PID namespace.
 
 ## Commands
 - `rd validate <workflow.yaml>`
@@ -126,6 +137,7 @@ A list of cleanup steps, guaranteed to run on success, failure or `rd stop`.
   (`finished_at - started_at`, never negative): the elapsed time so far while `running`, `null` while
   `waiting`. A responded `wait` step's duration includes the time spent waiting.
 - `rd list [--status S]`
+- `rd gc` (alias `reconcile`) - aborts runs whose owner process died; `--json` prints `{ reconciled: [run_id] }`.
 - `rd logs <run-id> [--step <id>]`
 - `rd stop <run-id>` - terminates the active process group cleanly (or aborts a `waiting` run) and runs `on_exit`.
 - `rd retry <run-id> [--step <id>] [--detach]` - skips steps that already succeeded, keeps their outputs

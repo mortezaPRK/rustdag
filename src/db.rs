@@ -8,16 +8,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::Serialize;
 
+use crate::process;
 use crate::spec::WorkflowSpec;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs(
     run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
     params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
     started_at TEXT, finished_at TEXT, pending_steps TEXT,
-    generation INTEGER NOT NULL DEFAULT 1);
+    generation INTEGER NOT NULL DEFAULT 1, pid_start_time INTEGER);
 CREATE TABLE IF NOT EXISTS step_runs(
     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
     iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
@@ -55,6 +56,9 @@ pub struct RunRecord {
     pub pending_steps_json: Option<String>,
     #[serde(skip)]
     pub generation: i64,
+    /// Identifies the process behind `pid`; absent in rows of older versions.
+    #[serde(skip)]
+    pub pid_start_time: Option<i64>,
 }
 
 pub struct NewRun<'a> {
@@ -146,7 +150,7 @@ fn check_run_id(run_id: &str) -> Result<()> {
 
 const RUN_COLUMNS: &str = "run_id, workflow_name, workflow_path, workflow_yaml, params_json, \
                            status, pid, exit_code, error, started_at, finished_at, pending_steps, \
-                           generation";
+                           generation, pid_start_time";
 
 fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
@@ -163,6 +167,7 @@ fn run_from_row(row: &Row) -> rusqlite::Result<RunRecord> {
         finished_at: row.get(10)?,
         pending_steps_json: row.get(11)?,
         generation: row.get(12)?,
+        pid_start_time: row.get(13)?,
     })
 }
 
@@ -342,6 +347,7 @@ impl Db {
         ensure_column(&tx, "step_runs", "prompt", "TEXT")?;
         ensure_column(&tx, "runs", "pending_steps", "TEXT")?;
         ensure_column(&tx, "runs", "generation", "INTEGER NOT NULL DEFAULT 1")?;
+        ensure_column(&tx, "runs", "pid_start_time", "INTEGER")?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(conn)
@@ -363,11 +369,12 @@ impl Db {
     pub fn create_run(&self, run: &NewRun) -> Result<()> {
         check_run_id(run.run_id)?;
         let params = serde_json::to_string(run.params)?;
+        let pid_start_time = run.pid.and_then(process::start_time);
         self.write(|conn| {
             conn.execute(
                 "INSERT INTO runs(run_id, workflow_name, workflow_path, workflow_yaml,
-                     params_json, status, pid, started_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     params_json, status, pid, started_at, pid_start_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 (
                     run.run_id,
                     run.workflow_name,
@@ -377,6 +384,7 @@ impl Db {
                     RUNNING,
                     run.pid,
                     now(),
+                    pid_start_time,
                 ),
             )
             .map_err(|e| match e.sqlite_error_code() {
@@ -411,11 +419,19 @@ impl Db {
         expected_pid: u32,
         new_pid: u32,
     ) -> Result<bool> {
+        let start_time = process::start_time(new_pid);
         self.write(|conn| {
             let changed = conn.execute(
-                "UPDATE runs SET pid = ?3
+                "UPDATE runs SET pid = ?3, pid_start_time = ?6
                  WHERE run_id = ?1 AND status = ?2 AND pid = ?4 AND generation = ?5",
-                (run_id, RUNNING, new_pid, expected_pid, generation),
+                (
+                    run_id,
+                    RUNNING,
+                    new_pid,
+                    expected_pid,
+                    generation,
+                    start_time,
+                ),
             )?;
             Ok(changed > 0)
         })
@@ -428,11 +444,19 @@ impl Db {
         expected_pid: Option<u32>,
         new_pid: u32,
     ) -> Result<bool> {
+        let start_time = process::start_time(new_pid);
         self.write(|conn| {
             let changed = conn.execute(
-                "UPDATE runs SET pid = ?3
+                "UPDATE runs SET pid = ?3, pid_start_time = ?6
                  WHERE run_id = ?1 AND status = ?2 AND pid IS ?4 AND generation = ?5",
-                (run_id, RUNNING, new_pid, expected_pid, generation),
+                (
+                    run_id,
+                    RUNNING,
+                    new_pid,
+                    expected_pid,
+                    generation,
+                    start_time,
+                ),
             )?;
             Ok(changed > 0)
         })
@@ -445,12 +469,13 @@ impl Db {
         owner_pid: Option<u32>,
         my_pid: u32,
     ) -> Result<bool> {
+        let start_time = process::start_time(my_pid);
         self.write(|conn| match owner_pid {
             Some(parent_pid) => {
                 let changed = conn.execute(
-                    "UPDATE runs SET pid = ?3
+                    "UPDATE runs SET pid = ?3, pid_start_time = ?6
                      WHERE run_id = ?1 AND status = ?2 AND (pid = ?3 OR pid = ?4) AND generation = ?5",
-                    (run_id, RUNNING, my_pid, parent_pid, generation),
+                    (run_id, RUNNING, my_pid, parent_pid, generation, start_time),
                 )?;
                 Ok(changed > 0)
             }
@@ -551,7 +576,8 @@ impl Db {
             .transpose()?;
         self.write(|conn| {
             let changed = conn.execute(
-                "UPDATE runs SET status = ?2, pid = NULL, finished_at = NULL, pending_steps = ?3
+                "UPDATE runs SET status = ?2, pid = NULL, pid_start_time = NULL, finished_at = NULL,
+                     pending_steps = ?3
                  WHERE run_id = ?1",
                 (run_id, WAITING, pending),
             )?;
@@ -733,11 +759,12 @@ impl Db {
     }
 
     pub fn claim_waiting_for_stop(&self, run_id: &str, generation: i64, pid: u32) -> Result<bool> {
+        let start_time = process::start_time(pid);
         self.write(|conn| {
             let changed = conn.execute(
-                "UPDATE runs SET status = ?2, pid = ?3
+                "UPDATE runs SET status = ?2, pid = ?3, pid_start_time = ?6
                  WHERE run_id = ?1 AND status = ?4 AND generation = ?5",
-                (run_id, RUNNING, pid, WAITING, generation),
+                (run_id, RUNNING, pid, WAITING, generation, start_time),
             )?;
             Ok(changed > 0)
         })
@@ -796,6 +823,7 @@ impl Db {
         from_step: Option<&str>,
         pid: u32,
     ) -> Result<RunRecord> {
+        let start_time = process::start_time(pid);
         self.write(|conn| {
             let run = self.get_run(run_id)?;
             if run.status != FAILED && run.status != ABORTED {
@@ -835,9 +863,10 @@ impl Db {
             };
             conn.execute(
                 "UPDATE runs SET status = ?2, pid = ?3, finished_at = NULL, error = NULL,
-                     exit_code = NULL, generation = generation + 1, pending_steps = ?4
+                     exit_code = NULL, generation = generation + 1, pending_steps = ?4,
+                     pid_start_time = ?5
                  WHERE run_id = ?1",
-                (run_id, RUNNING, pid, pending_steps),
+                (run_id, RUNNING, pid, pending_steps, start_time),
             )?;
             self.get_run(run_id)
         })
@@ -863,6 +892,7 @@ impl Db {
             }
         };
 
+        let start_time = process::start_time(pid);
         self.write(|conn| {
             let leaf = select_waiting_leaf(conn, run_id, step, Some(expected_id))?;
 
@@ -897,9 +927,9 @@ impl Db {
 
             conn.execute(
                 "UPDATE runs SET status = ?2, pid = ?3, finished_at = NULL, error = NULL,
-                     exit_code = NULL, generation = generation + 1
+                     exit_code = NULL, generation = generation + 1, pid_start_time = ?4
                  WHERE run_id = ?1",
-                (run_id, RUNNING, pid),
+                (run_id, RUNNING, pid, start_time),
             )?;
 
             get_run_on_conn(conn, run_id)
