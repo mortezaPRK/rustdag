@@ -10,6 +10,7 @@ No server, UI or scheduler.
 - Step outputs, from `$RD_OUTPUT_FILE` or JSON on stdout
 - `on_exit` cleanup, detached runs, `stop` and `retry`
 - Runs whose process died are detected and aborted
+- Single-flight runs with `concurrency_key` or `--lock-key`
 - `--json` on every command
 
 ## Install
@@ -42,7 +43,7 @@ cargo install --path .
 
 ```sh
 rd validate <workflow.yaml>
-rd start <workflow.yaml> [--run-id <id>] [--detach] [--param k=v]... [-- k=v ...]
+rd start <workflow.yaml> [--run-id <id>] [--detach] [--lock-key <key>] [--wait-lock] [--param k=v]... [-- k=v ...]
 rd status <run-id>
 rd list [--status running|waiting|succeeded|failed|aborted]
 rd logs <run-id> [--step <id>]

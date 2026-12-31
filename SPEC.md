@@ -17,7 +17,8 @@ SQLite WAL and `busy_timeout`; writes use `BEGIN IMMEDIATE`, so several processe
 ```sql
 runs(run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
      params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
-     started_at TEXT, finished_at TEXT, pid_start_time INTEGER)
+     started_at TEXT, finished_at TEXT, pid_start_time INTEGER,
+     lock_key TEXT)   -- unique among 'running' and 'waiting' runs
 
 step_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
           iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER, prompt TEXT,
@@ -69,10 +70,22 @@ on_exit:
     run: rm -rf out
 ```
 
-Top-level keys: `name`, `description`, `shell`, `working_dir`, `params`, `env`, `steps`, `on_exit`.
+Top-level keys: `name`, `description`, `shell`, `working_dir`, `concurrency_key`, `params`, `env`, `steps`, `on_exit`.
 Params are passed with `--param k=v` or `-- k=v`.
 
 Step keys: `id`, `depends`, `working_dir`, `env`, `when`, and one of `run` (with optional `outputs`), `loop`, or `wait` (`wait: true` or `wait: { prompt: "..." }`).
+
+### Concurrency keys
+`concurrency_key: deploy-${params.project}` or `rd start --lock-key <key>` (which overrides it and is
+used literally) allows only one `running` or `waiting` run per key in a database, whatever the workflow.
+The key may only refer to declared parameters and must not resolve to `""`.
+- The lock is taken when the run is recorded, so `rd start --detach` holds it before returning. It is
+  released when the run ends; a `waiting` run keeps it.
+- A `running` holder whose owner process died is reconciled (see Dead runners) and the key reclaimed.
+- Otherwise `rd start` and `rd retry` exit with code 2; `--json` prints
+  `{ error, code: "lock_held", lock_key, holder_run_id }` to stderr.
+- `rd start --wait-lock` polls until the key is free. `SIGINT` or `SIGTERM` ends the wait without
+  recording a run. Waiters are not queued in order.
 
 ### Outputs
 - Every step gets `$RD_OUTPUT_FILE`; its `key=value` lines are ingested automatically.
@@ -127,7 +140,7 @@ same host and in the same PID namespace.
 
 ## Commands
 - `rd validate <workflow.yaml>`
-- `rd start <workflow.yaml> [--run-id <id>] [--detach] [--param k=v]... [-- k=v ...]`
+- `rd start <workflow.yaml> [--run-id <id>] [--detach] [--lock-key <key>] [--wait-lock] [--param k=v]... [-- k=v ...]`
   Generates a ULID if `--run-id` is omitted. A duplicate run ID is refused atomically in SQLite before
   anything is spawned. `--detach` runs in a new OS session (`setsid`), confirms that the run record
   exists and returns `{ run_id, pid, status }` immediately.
