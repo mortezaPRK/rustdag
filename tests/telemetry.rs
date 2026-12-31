@@ -237,6 +237,27 @@ fn retry_and_stop_stay_in_the_trace() {
 }
 
 #[test]
+fn runs_in_different_databases_sharing_a_trace_have_distinct_spans() {
+    let collector = Collector::start();
+    let traceparent = format!("00-{TRACE}-{PARENT}-01");
+    let env = [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url.as_str()),
+        ("TRACEPARENT", traceparent.as_str()),
+    ];
+    for _ in 0..2 {
+        let sandbox = Sandbox::new();
+        sandbox.write("flow.yaml", "name: flow\nsteps: [{id: a, run: 'true'}]\n");
+        let result = traced(&sandbox, &env, &["start", "flow.yaml"]);
+        assert!(result.status.success(), "{}", describe(&result));
+    }
+
+    let spans = collector.spans();
+    let steps = named(&spans, "a");
+    assert_eq!(steps.len(), 2);
+    assert_ne!(steps[0]["spanId"], steps[1]["spanId"]);
+}
+
+#[test]
 fn nothing_is_traced_without_an_endpoint() {
     let sandbox = Sandbox::new();
     sandbox.write("flow.yaml", FLOW);

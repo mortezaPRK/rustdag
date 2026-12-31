@@ -84,6 +84,10 @@ struct Context {
     parent_span_id: Option<String>,
     flags: u8,
     tracestate: Option<String>,
+    /// Random per run, so that runs sharing a trace get distinct step span IDs.
+    /// Unlike the root span ID, a retry keeps it. Empty if stored without one.
+    #[serde(default)]
+    namespace: String,
 }
 
 impl Context {
@@ -93,6 +97,7 @@ impl Context {
             .ok()
             .and_then(|v| parse_traceparent(&v));
         let span_id = random_hex::<8>()?;
+        let namespace = random_hex::<8>()?;
         Ok(match incoming {
             Some((trace_id, parent, flags)) => Self {
                 trace_id,
@@ -100,6 +105,7 @@ impl Context {
                 parent_span_id: Some(parent),
                 flags,
                 tracestate: std::env::var("TRACESTATE").ok().filter(|v| !v.is_empty()),
+                namespace,
             },
             None => Self {
                 trace_id: random_hex::<16>()?,
@@ -107,13 +113,14 @@ impl Context {
                 parent_span_id: None,
                 flags: SAMPLED,
                 tracestate: None,
+                namespace,
             },
         })
     }
 
     /// Derived from the row, so it is known before the step's span is exported.
     fn step_span_id(&self, row: i64) -> String {
-        let seed = u64::from_str_radix(&self.trace_id[16..], 16).unwrap_or_default();
+        let seed = u64::from_str_radix(&self.namespace, 16).unwrap_or_default();
         // SplitMix64.
         let mut x = seed.wrapping_add((row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -187,7 +194,12 @@ impl Tracer {
                 }
                 None => return Ok(None),
             };
-            Ok(Some(serde_json::from_str(&stored)?))
+            let mut context: Context = serde_json::from_str(&stored)?;
+            if context.namespace.is_empty() {
+                context.namespace = random_hex::<8>()?;
+                db.set_trace_context(run_id, &serde_json::to_string(&context)?)?;
+            }
+            Ok(Some(context))
         };
         match load() {
             Ok(context) => Some(Self {
@@ -381,6 +393,35 @@ mod tests {
         ] {
             assert_eq!(parse_traceparent(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn step_span_ids_depend_on_the_run_and_survive_storage() {
+        let context = |namespace: &str| -> Context {
+            serde_json::from_value(json!({
+                "trace_id": "0af7651916cd43dd8448eb211c80319c",
+                "span_id": "b7ad6b7169203331",
+                "flags": 1,
+                "namespace": namespace,
+            }))
+            .unwrap()
+        };
+        let one = context("0000000000000001");
+        assert_ne!(
+            one.step_span_id(1),
+            context("0000000000000002").step_span_id(1)
+        );
+        let stored: Context = serde_json::from_str(&serde_json::to_string(&one).unwrap()).unwrap();
+        assert_eq!(stored.step_span_id(1), one.step_span_id(1));
+
+        // A context stored before there was a namespace still loads.
+        let old = r#"{"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"b7ad6b7169203331","parent_span_id":null,"flags":1,"tracestate":null}"#;
+        assert!(
+            serde_json::from_str::<Context>(old)
+                .unwrap()
+                .namespace
+                .is_empty()
+        );
     }
 
     #[test]
