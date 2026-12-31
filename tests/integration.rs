@@ -1140,3 +1140,93 @@ fn running_and_stopped_steps_report_durations() {
     assert!(step["finished_at"].is_string(), "{step}");
     assert!(step["duration_ms"].is_i64(), "{step}");
 }
+
+/// Starts a foreground run and waits until its step is running.
+fn start_orphanable(sandbox: &Sandbox, run_id: &str) -> std::process::Child {
+    sandbox.write(
+        "orphan.yaml",
+        r#"
+steps:
+  - id: wait
+    run: echo $$ > step-pid; touch started-$RD_RUN_ID; sleep 60
+on_exit:
+  - id: cleanup
+    run: echo "$RD_RUN_ID" >> exit-marker
+"#,
+    );
+    let child = sandbox
+        .command(env!("CARGO_BIN_EXE_rd"))
+        .arg("--db")
+        .arg(sandbox.file("rd.db"))
+        .args(["start", "orphan.yaml", "--run-id", run_id])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the step to start", || {
+        sandbox.file(&format!("started-{run_id}")).exists()
+    });
+    child
+}
+
+#[test]
+fn gc_aborts_killed_runs_and_leaves_live_ones() {
+    let sandbox = Sandbox::new();
+    let _guard = StopOnDrop(&sandbox, "live");
+    let mut live = start_orphanable(&sandbox, "live");
+    let mut dead = start_orphanable(&sandbox, "dead");
+    let pid = dead.id();
+    dead.kill().unwrap();
+
+    // The killed runner is still an unreaped zombie here.
+    let swept = sandbox.json(&["gc"]);
+    assert_eq!(swept["reconciled"], serde_json::json!(["dead"]));
+    dead.wait().unwrap();
+
+    let status = sandbox.status("dead");
+    assert_eq!(status["status"], "aborted");
+    assert!(status["finished_at"].is_string(), "{status}");
+    assert_eq!(
+        status["error"],
+        format!("owner process {pid} exited unexpectedly")
+    );
+    assert_eq!(step_status(&status, "wait"), "aborted");
+    assert_eq!(sandbox.read("exit-marker"), "dead\n");
+    assert_eq!(sandbox.status("live")["status"], "running");
+
+    assert_eq!(
+        sandbox.json(&["reconcile"])["reconciled"],
+        serde_json::json!([])
+    );
+    sandbox.json(&["stop", "live"]);
+    live.wait().unwrap();
+}
+
+#[test]
+fn status_and_list_reconcile_lazily_and_run_on_exit_once() {
+    let sandbox = Sandbox::new();
+    for run_id in ["one", "two", "three"] {
+        let mut runner = start_orphanable(&sandbox, run_id);
+        runner.kill().unwrap();
+        runner.wait().unwrap();
+    }
+
+    assert_eq!(sandbox.status("one")["status"], "aborted");
+    assert_eq!(sandbox.read("exit-marker"), "one\n");
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| sandbox.json(&["list"]));
+        }
+    });
+    wait_until("both runs to be aborted", || {
+        let runs = sandbox.json(&["list", "--status", "aborted"]);
+        runs.as_array().unwrap().len() == 3
+    });
+    let mut cleaned: Vec<String> = sandbox
+        .read("exit-marker")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    cleaned.sort();
+    assert_eq!(cleaned, ["one", "three", "two"]);
+}

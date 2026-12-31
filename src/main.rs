@@ -1,5 +1,6 @@
 mod db;
 mod expr;
+mod process;
 mod runner;
 mod spec;
 
@@ -62,6 +63,9 @@ enum Command {
     },
     /// Stop a running or waiting run
     Stop { run_id: String },
+    /// Abort running runs whose owner process died
+    #[command(visible_alias = "reconcile")]
+    Gc,
     /// Re-run a failed or aborted run
     Retry {
         run_id: String,
@@ -155,6 +159,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Command::Gc => gc(&open()?, json),
         Command::Retry {
             run_id,
             step,
@@ -343,7 +348,30 @@ fn validate(path: &Path, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn gc(db: &Db, json: bool) -> anyhow::Result<()> {
+    let (aborted, errors) = runner::reconcile_all(db)?;
+    if json {
+        println!("{}", json!({ "reconciled": aborted }));
+    } else {
+        for run_id in &aborted {
+            println!("run {run_id} {}", db::ABORTED);
+        }
+    }
+    match errors.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Reading a run must work even if cleaning up after it fails.
+fn warn(error: &anyhow::Error) {
+    eprintln!("warning: {error:#}");
+}
+
 fn status(db: &Db, run_id: &str, json: bool) -> anyhow::Result<()> {
+    if let Err(e) = runner::reconcile(db, &db.get_run(run_id)?) {
+        warn(&e);
+    }
     let run = db.get_run(run_id)?;
     let steps = db.list_step_runs(run_id)?;
     let outputs = db.get_all_outputs(run_id)?;
@@ -438,6 +466,7 @@ fn step_label(step: &StepRun) -> String {
 
 fn list(db: &Db, status: Option<Status>, json: bool) -> anyhow::Result<()> {
     let status = status.and_then(|s| s.to_possible_value());
+    runner::reconcile_all(db)?.1.iter().for_each(warn);
     let runs = db.list_runs(status.as_ref().map(|s| s.get_name()))?;
     if json {
         println!("{}", serde_json::to_string(&runs)?);
