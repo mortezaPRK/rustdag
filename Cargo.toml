@@ -16,10 +16,13 @@ clap = { version = "4.6", features = ["derive", "env"] }
 jiff = "1"
 libc = "0.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
+# `ring` rather than the default `aws-lc-rs`, which is harder to cross-compile.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 serde_json = "1"
 ulid = "3"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]
 tempfile = "3"

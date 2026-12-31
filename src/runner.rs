@@ -22,6 +22,7 @@ use crate::spec::{
     LoopSpec, OnExhaust, OnExitStepSpec, OutputExtract, StepSpec, WaitSpec, WorkflowSpec,
     topo_order,
 };
+use crate::telemetry::{self, Tracer};
 
 const POLL: Duration = Duration::from_millis(25);
 /// How long a step's process group has to exit after `SIGTERM`.
@@ -209,6 +210,9 @@ pub fn prepare_retry(
     pid: u32,
 ) -> Result<RunRecord> {
     let run = with_lock(db, false, || db.prepare_retry(run_id, from_step, pid))?;
+    if let Err(e) = telemetry::new_root_span(db, run_id) {
+        eprintln!("warning: cannot trace run `{run_id}`: {e:#}");
+    }
     remove_if_present(&db.log_dir_for_run(run_id).join(ON_EXIT_MARKER))?;
     Ok(run)
 }
@@ -229,16 +233,34 @@ pub fn execute(
     }
     let run = db.get_run(run_id)?;
 
+    let tracer = Tracer::for_run(db, run_id, true);
     let runner = match Runner::new(db, run) {
-        Ok(runner) => runner,
+        Ok(mut runner) => {
+            runner.tracer = tracer.as_ref();
+            runner
+        }
         Err(e) => {
             let _ = db.abort_running_steps(run_id);
-            return db.finish_run(run_id, FAILED, None, Some(&format!("{e:#}")));
+            let finished = db.finish_run(run_id, FAILED, None, Some(&format!("{e:#}")))?;
+            if let Some(tracer) = &tracer {
+                tracer.run_stopped(db, &finished);
+            }
+            return Ok(finished);
         }
     };
-    let mut outcome = runner
+    let outcome = runner
         .run_dag(mode)
         .unwrap_or_else(|e| Outcome::failed(None, format!("{e:#}")));
+    let run = settle(db, &runner, outcome)?;
+    if let Some(tracer) = &tracer {
+        tracer.run_stopped(db, &run);
+    }
+    Ok(run)
+}
+
+/// Records how a run that went through its DAG ended, or that it paused.
+fn settle(db: &Db, runner: &Runner, mut outcome: Outcome) -> Result<RunRecord> {
+    let run_id = &runner.run_id;
     if stop_requested() {
         outcome = Outcome::Aborted;
     }
@@ -411,17 +433,23 @@ fn finalize_claimed_run(db: &Db, run_id: &str, reason: &str) -> Result<String> {
     remove_if_present(&pgid_file)?;
     db.abort_running_steps(run_id)?;
     let mut error = reason.to_string();
+    // A run that was never traced is not attached to this process's trace.
+    let tracer = Tracer::for_run(db, run_id, false);
     if !log_dir.join(ON_EXIT_MARKER).exists() {
         match Runner::new(db, run) {
             Ok(mut runner) => {
                 // Enforce CLEANUP_BUDGET, as for a runner that was told to stop.
                 runner.stopping = true;
+                runner.tracer = tracer.as_ref();
                 runner.run_on_exit();
             }
             Err(e) => error = format!("{reason}; cannot run on_exit: {e:#}"),
         }
     }
     let finished = db.finish_run(run_id, ABORTED, None, Some(&error))?;
+    if let Some(tracer) = &tracer {
+        tracer.run_stopped(db, &finished);
+    }
     Ok(finished.status)
 }
 
@@ -546,6 +574,7 @@ struct Runner<'a> {
     cleanup_deadline: Cell<Option<Instant>>,
     /// Cleaning up a run that is being aborted, without a signal saying so.
     stopping: bool,
+    tracer: Option<&'a Tracer>,
 }
 
 impl<'a> Runner<'a> {
@@ -567,6 +596,7 @@ impl<'a> Runner<'a> {
             log_dir,
             cleanup_deadline: Cell::new(None),
             stopping: false,
+            tracer: None,
         })
     }
 
@@ -976,7 +1006,7 @@ impl<'a> Runner<'a> {
             task.iteration,
             Some((&stdout, &stderr)),
         )?;
-        let result = self.run_script(task, loop_index, &stdout, &stderr, &output);
+        let result = self.run_script(task, row, loop_index, &stdout, &stderr, &output);
         let _ = std::fs::remove_file(&output);
 
         let outcome = match result {
@@ -1001,6 +1031,9 @@ impl<'a> Runner<'a> {
             Outcome::Waiting { .. } => unreachable!("run_task does not return Waiting"),
         };
         self.db.finish_step_run(row, status, code)?;
+        if let Some(tracer) = self.tracer {
+            tracer.steps_finished(self.db);
+        }
         Ok(outcome)
     }
 
@@ -1028,6 +1061,7 @@ impl<'a> Runner<'a> {
     fn run_script(
         &self,
         task: &Task,
+        row: i64,
         loop_index: Option<u32>,
         stdout: &Path,
         stderr: &Path,
@@ -1056,6 +1090,9 @@ impl<'a> Runner<'a> {
             Some(i) => cmd.env("RD_LOOP_INDEX", i.to_string()),
             None => cmd.env_remove("RD_LOOP_INDEX"),
         };
+        if let Some(tracer) = self.tracer {
+            tracer.inject(&mut cmd, row);
+        }
         for (name, value) in self.spec.env.iter().chain(task.env) {
             cmd.env(name, interpolate(value, &ctx));
         }

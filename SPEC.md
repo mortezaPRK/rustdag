@@ -18,11 +18,12 @@ SQLite WAL and `busy_timeout`; writes use `BEGIN IMMEDIATE`, so several processe
 runs(run_id TEXT PRIMARY KEY, workflow_name TEXT, workflow_path TEXT, workflow_yaml TEXT,
      params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
      started_at TEXT, finished_at TEXT, pid_start_time INTEGER,
-     lock_key TEXT)   -- unique among 'running' and 'waiting' runs
+     lock_key TEXT,   -- unique among 'running' and 'waiting' runs
+     trace_context TEXT)
 
 step_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
           iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER, prompt TEXT,
-          stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT)
+          stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT, traced INTEGER)
 
 run_tags(run_id TEXT, key TEXT, value TEXT, PRIMARY KEY(run_id, key))
 
@@ -168,7 +169,24 @@ same host and in the same PID namespace.
 Where a command takes a `<run-id>`, a prefix of it works too (case-sensitive). An exact ID wins over
 longer ones; a prefix matching several runs is an error that lists them.
 
+## Tracing
+Tracing is on only when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (used as is) or
+`OTEL_EXPORTER_OTLP_ENDPOINT` (`/v1/traces` is appended) is set. Otherwise `rd` makes no network calls
+and sets no trace variables.
+- Spans are sent as OTLP/HTTP JSON, whatever `OTEL_EXPORTER_OTLP_PROTOCOL` says.
+  `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME` (default `rustdag`) are honoured.
+- A run has a root span (`rd.run_id`, `rd.workflow`, `rd.status`, `rd.tag.*`, `rd.param.*`; parameter
+  values are exported as they are), sent when the run ends. Each step run, including loop, `wait`,
+  skipped and `on_exit` steps, has a child span (`rd.step_id`, `rd.status`, `rd.attempt`,
+  `rd.iteration`, `rd.exit_code`, `rd.loop_id`), sent when it has finished.
+- Every step gets `TRACEPARENT` (and `TRACESTATE`) naming its own span; the step's `env` can override it.
+- The trace context is stored with the run: it continues the `TRACEPARENT` of the process that first
+  executes it, or starts a new trace, so `respond`, `retry`, `stop` and reconciliation stay in the same
+  trace. A retry gets a new root span. An unsampled `TRACEPARENT` is propagated but nothing is sent.
+- Each process needs the variables itself. Export never fails a run: a request times out after 2 seconds,
+  and after a failure the process only tries once more, when the run ends or pauses.
+
 ## Engineering
 Rust stable, edition 2024. `rusqlite` (bundled), `clap` derive, `serde`. Errors are clear and actionable.
 CI: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` on Linux only (not macOS).
-Tests are mostly CLI integration tests against temp dirs; no network in tests.
+Tests are mostly CLI integration tests against temp dirs; only loopback networking in tests.

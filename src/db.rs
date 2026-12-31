@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::process;
 use crate::spec::WorkflowSpec;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs(
@@ -20,12 +20,12 @@ CREATE TABLE IF NOT EXISTS runs(
     params_json TEXT, status TEXT, pid INTEGER, exit_code INTEGER, error TEXT,
     started_at TEXT, finished_at TEXT, pending_steps TEXT,
     generation INTEGER NOT NULL DEFAULT 1, pid_start_time INTEGER,
-    lock_key TEXT);
+    lock_key TEXT, trace_context TEXT);
 CREATE TABLE IF NOT EXISTS step_runs(
     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, step_id TEXT, loop_id TEXT,
     iteration INTEGER, attempt INTEGER, status TEXT, exit_code INTEGER,
     stdout_path TEXT, stderr_path TEXT, started_at TEXT, finished_at TEXT,
-    prompt TEXT);
+    prompt TEXT, traced INTEGER);
 CREATE INDEX IF NOT EXISTS step_runs_by_step ON step_runs(run_id, step_id);
 CREATE TABLE IF NOT EXISTS run_tags(
     run_id TEXT, key TEXT, value TEXT, PRIMARY KEY(run_id, key));
@@ -413,6 +413,8 @@ impl Db {
         ensure_column(&tx, "runs", "generation", "INTEGER NOT NULL DEFAULT 1")?;
         ensure_column(&tx, "runs", "pid_start_time", "INTEGER")?;
         ensure_column(&tx, "runs", "lock_key", "TEXT")?;
+        ensure_column(&tx, "runs", "trace_context", "TEXT")?;
+        ensure_column(&tx, "step_runs", "traced", "INTEGER")?;
         tx.execute_batch(LOCK_INDEX)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -798,11 +800,51 @@ impl Db {
 
     /// Step runs in the order they started.
     pub fn list_step_runs(&self, run_id: &str) -> Result<Vec<StepRun>> {
-        let mut stmt = self.conn.prepare(
+        self.select_step_runs(run_id, "TRUE")
+    }
+
+    /// Finished step runs whose span has not been exported.
+    pub fn untraced_step_runs(&self, run_id: &str) -> Result<Vec<StepRun>> {
+        self.select_step_runs(run_id, "traced IS NULL AND finished_at IS NOT NULL")
+    }
+
+    pub fn mark_traced(&self, ids: &[i64]) -> Result<()> {
+        self.write(|conn| {
+            for id in ids {
+                conn.execute("UPDATE step_runs SET traced = 1 WHERE id = ?1", [id])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn trace_context(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT trace_context FROM runs WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_trace_context(&self, run_id: &str, context: &str) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE runs SET trace_context = ?2 WHERE run_id = ?1",
+                (run_id, context),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn select_step_runs(&self, run_id: &str, filter: &str) -> Result<Vec<StepRun>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, step_id, loop_id, iteration, attempt, status, exit_code,
                     stdout_path, stderr_path, started_at, finished_at, prompt
-             FROM step_runs WHERE run_id = ?1 ORDER BY id",
-        )?;
+             FROM step_runs WHERE run_id = ?1 AND {filter} ORDER BY id"
+        ))?;
         let rows = stmt.query_map([run_id], |row| {
             let status: String = row.get(5)?;
             let started_at: String = row.get(9)?;
