@@ -173,7 +173,9 @@ longer ones; a prefix matching several runs is an error that lists them.
 Tracing is on only when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (used as is) or
 `OTEL_EXPORTER_OTLP_ENDPOINT` (`/v1/traces` is appended) is set. Otherwise `rd` makes no network calls
 and sets no trace variables.
-- Spans are sent as OTLP/HTTP JSON, whatever `OTEL_EXPORTER_OTLP_PROTOCOL` says.
+- Spans are sent over OTLP/HTTP in the encoding named by `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else
+  `OTEL_EXPORTER_OTLP_PROTOCOL`: `http/protobuf` (default) or `http/json`. Any other value prints a
+  warning and nothing is sent.
   `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME` (default `rustdag`) are honoured.
 - A run has a root span (`rd.run_id`, `rd.workflow`, `rd.status`, `rd.tag.*`, `rd.param.*`; parameter
   values are exported as they are), sent when the run ends. Each step run, including loop, `wait`,
