@@ -1,6 +1,6 @@
 [package]
 name = "rustdag"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "A serverless, CLI-only local workflow runner"
 license = "MIT"
