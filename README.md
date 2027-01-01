@@ -93,6 +93,7 @@ rd start build.yaml --param profile=release
 ## Tracing
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` (for example `http://localhost:4318`) to export one trace per run, with a
-span per step, over OTLP/HTTP JSON. Steps receive `TRACEPARENT`, so tools they start join the trace.
+span per step, over OTLP/HTTP protobuf, or JSON with `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`.
+Steps receive `TRACEPARENT`, so tools they start join the trace.
 
 See [SPEC.md](SPEC.md) for the full workflow format and semantics.

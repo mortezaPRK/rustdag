@@ -58,7 +58,14 @@ impl Collector {
                 if reader.read_exact(&mut body).is_err() {
                     continue;
                 }
-                request.body = serde_json::from_slice(&body).unwrap_or_default();
+                request.body = if request
+                    .headers
+                    .contains("content-type: application/x-protobuf")
+                {
+                    decode(Message::Request, &body)
+                } else {
+                    serde_json::from_slice(&body).unwrap_or_default()
+                };
                 received.lock().unwrap().push(request);
                 std::thread::sleep(delay);
                 let _ = reader.get_mut().write_all(
@@ -81,6 +88,95 @@ impl Collector {
             })
             .collect()
     }
+}
+
+/// The protobuf messages of an export.
+#[derive(Clone, Copy)]
+enum Message {
+    Request,
+    ResourceSpans,
+    Resource,
+    ScopeSpans,
+    Scope,
+    Span,
+    Status,
+    KeyValue,
+    AnyValue,
+}
+
+fn varint(bytes: &mut &[u8]) -> u64 {
+    let mut value = 0;
+    for shift in (0..).step_by(7) {
+        let (&byte, rest) = bytes.split_first().unwrap();
+        *bytes = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            break;
+        }
+    }
+    value
+}
+
+/// Reads protobuf into the shape of the JSON encoding.
+fn decode(message: Message, mut bytes: &[u8]) -> Value {
+    use Message as M;
+
+    let mut object = serde_json::Map::new();
+    while !bytes.is_empty() {
+        let tag = varint(&mut bytes);
+        let (number, data) = match tag & 7 {
+            0 => (varint(&mut bytes), &[][..]),
+            1 => {
+                let (value, rest) = bytes.split_at(8);
+                bytes = rest;
+                (u64::from_le_bytes(value.try_into().unwrap()), &[][..])
+            }
+            2 => {
+                let length = varint(&mut bytes) as usize;
+                let (value, rest) = bytes.split_at(length);
+                bytes = rest;
+                (0, value)
+            }
+            other => panic!("wire type {other}"),
+        };
+        let text = || Value::from(std::str::from_utf8(data).unwrap());
+        let hex = || Value::from(data.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let (key, value, repeated) = match (message, tag >> 3, tag & 7) {
+            (M::Request, 1, 2) => ("resourceSpans", decode(M::ResourceSpans, data), true),
+            (M::ResourceSpans, 1, 2) => ("resource", decode(M::Resource, data), false),
+            (M::ResourceSpans, 2, 2) => ("scopeSpans", decode(M::ScopeSpans, data), true),
+            (M::Resource, 1, 2) => ("attributes", decode(M::KeyValue, data), true),
+            (M::ScopeSpans, 1, 2) => ("scope", decode(M::Scope, data), false),
+            (M::ScopeSpans, 2, 2) => ("spans", decode(M::Span, data), true),
+            (M::Scope, 1, 2) => ("name", text(), false),
+            (M::Scope, 2, 2) => ("version", text(), false),
+            (M::Span, 1, 2) => ("traceId", hex(), false),
+            (M::Span, 2, 2) => ("spanId", hex(), false),
+            (M::Span, 4, 2) => ("parentSpanId", hex(), false),
+            (M::Span, 5, 2) => ("name", text(), false),
+            (M::Span, 6, 0) => ("kind", number.into(), false),
+            (M::Span, 7, 1) => ("startTimeUnixNano", number.to_string().into(), false),
+            (M::Span, 8, 1) => ("endTimeUnixNano", number.to_string().into(), false),
+            (M::Span, 9, 2) => ("attributes", decode(M::KeyValue, data), true),
+            (M::Span, 15, 2) => ("status", decode(M::Status, data), false),
+            (M::Status, 2, 2) => ("message", text(), false),
+            (M::Status, 3, 0) => ("code", number.into(), false),
+            (M::KeyValue, 1, 2) => ("key", text(), false),
+            (M::KeyValue, 2, 2) => ("value", decode(M::AnyValue, data), false),
+            (M::AnyValue, 1, 2) => ("stringValue", text(), false),
+            (M::AnyValue, 3, 0) => ("intValue", (number as i64).to_string().into(), false),
+            (_, field, wire) => panic!("unexpected field {field} of wire type {wire}"),
+        };
+        if repeated {
+            let list = object
+                .entry(key)
+                .or_insert_with(|| Value::Array(Vec::new()));
+            list.as_array_mut().unwrap().push(value);
+        } else {
+            object.insert(key.into(), value);
+        }
+    }
+    Value::Object(object)
 }
 
 fn traced(sandbox: &Sandbox, env: &[(&str, &str)], args: &[&str]) -> Output {
@@ -194,6 +290,11 @@ fn a_run_is_one_trace_across_wait_and_respond() {
     let requests = collector.requests.lock().unwrap();
     assert!(requests[0].path.starts_with("POST /v1/traces "));
     assert!(requests[0].headers.contains("x-token: a b"));
+    assert!(
+        requests[0]
+            .headers
+            .contains("content-type: application/x-protobuf")
+    );
     assert_eq!(
         requests[0].body["resourceSpans"][0]["resource"]["attributes"][0]["value"]["stringValue"],
         "tested"
@@ -255,6 +356,64 @@ fn runs_in_different_databases_sharing_a_trace_have_distinct_spans() {
     let steps = named(&spans, "a");
     assert_eq!(steps.len(), 2);
     assert_ne!(steps[0]["spanId"], steps[1]["spanId"]);
+}
+
+#[test]
+fn the_protocol_is_chosen_by_the_environment() {
+    const GENERAL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
+    const TRACES: &str = "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL";
+    for (protocols, content_type) in [
+        (&[(GENERAL, "http/json")][..], "application/json"),
+        (&[(TRACES, "http/json")], "application/json"),
+        (
+            &[(GENERAL, "http/protobuf"), (TRACES, "http/json")],
+            "application/json",
+        ),
+        (
+            &[(GENERAL, "http/json"), (TRACES, "http/protobuf")],
+            "application/x-protobuf",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.write("flow.yaml", "name: flow\nsteps: [{id: a, run: 'true'}]\n");
+        let collector = Collector::start();
+        let mut env = vec![("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url.as_str())];
+        env.extend(protocols);
+
+        let result = traced(&sandbox, &env, &["start", "flow.yaml"]);
+
+        assert!(result.status.success(), "{}", describe(&result));
+        let spans = collector.spans();
+        let root = named(&spans, "flow")[0];
+        assert_eq!(named(&spans, "a")[0]["parentSpanId"], root["spanId"]);
+        let header = format!("content-type: {content_type}\r\n");
+        let requests = collector.requests.lock().unwrap();
+        assert!(
+            requests.iter().all(|r| r.headers.contains(&header)),
+            "{protocols:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_protocol_only_warns() {
+    let sandbox = Sandbox::new();
+    sandbox.write("flow.yaml", "steps: [{id: a, run: 'true'}]\n");
+    let collector = Collector::start();
+    let env = [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url.as_str()),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+    ];
+
+    let result = traced(&sandbox, &env, &["start", "flow.yaml"]);
+
+    assert!(result.status.success(), "{}", describe(&result));
+    let warning = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        warning.contains("unsupported OTLP protocol `grpc`"),
+        "{warning}"
+    );
+    assert!(collector.requests.lock().unwrap().is_empty());
 }
 
 #[test]
